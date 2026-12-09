@@ -1,0 +1,7 @@
+flowchart TD
+  A[Documentation URL] --> B[server/routers.ts<br/>crawl.fetchPage]
+  B --> C[Same-origin queue crawl]
+  C --> D[HTML to Markdown]
+  D --> E[Section-level translation<br/>formal Myanmar style]
+  E --> F[Manifest + numbered .md files]
+  F --> G[ZIP export]

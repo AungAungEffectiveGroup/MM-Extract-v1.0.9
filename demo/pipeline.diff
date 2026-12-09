@@ -1,0 +1,118 @@
+--- /tmp/mmextract-orig/lib/mm-pipeline.ts	2026-12-09 20:32:28.000000000 +0000
++++ mmextract/lib/mm-pipeline.ts	2026-12-09 21:53:39.954934921 +0000
+@@ -89,6 +89,15 @@
+ }
+ 
+ export async function fetchHtml(url: string, timeoutMs = 20000, attempts = 4): Promise<string> {
++  // Documentation sites often block browser CORS. When the app has registered the
++  // server fetch route, use it first so every same-origin page can be crawled.
++  if (serverFetchFallback) {
++    try {
++      return await serverFetchFallback(url);
++    } catch {
++      /* fall through to the direct browser request below */
++    }
++  }
+   let lastError: Error = new Error("Fetch failed");
+   for (let attempt = 1; attempt <= attempts; attempt++) {
+     try {
+@@ -100,7 +109,7 @@
+       await sleep(600 * 2 ** (attempt - 1) + Math.random() * 300); // 0.6s, 1.2s, 2.4s ...
+     }
+   }
+-  // last resort: the server's network stack does not share the phone's HTTP/2 problem
++  // second chance: the server's network stack does not share the phone's HTTP/2 problem
+   if (serverFetchFallback && !/HTTP (404|410)/.test(lastError.message)) {
+     try {
+       return await serverFetchFallback(url);
+@@ -154,7 +163,37 @@
+   return out;
+ }
+ 
+-export function htmlToMarkdown(html: string): { title: string; markdown: string } {
++const tableCellToMarkdown = (cell: string): string => {
++  const codes: string[] = [];
++  const withPlaceholders = cell.replace(/<code[^>]*>([\s\S]*?)<\/code>/gi, (_match, code: string) => {
++    codes.push(decodeEntities(stripTags(code)).trim());
++    return `\u0000${codes.length - 1}\u0000`;
++  });
++  const text = decodeEntities(stripTags(withPlaceholders))
++    .replace(/\u0000(\d+)\u0000/g, (_match, index: string) => `\`${codes[Number(index)]}\``)
++    .replace(/\s+/g, " ")
++    .trim();
++  return text.replace(/\|/g, "\\|");
++};
++
++const tableToMarkdown = (table: string): string => {
++  const rows: string[][] = [];
++  for (const row of table.match(/<tr[\s\S]*?<\/tr>/gi) ?? []) {
++    const cells = Array.from(row.matchAll(/<t[hd][^>]*>([\s\S]*?)<\/t[hd]>/gi)).map((cell) =>
++      tableCellToMarkdown(cell[1]),
++    );
++    if (cells.length > 0) rows.push(cells);
++  }
++  if (rows.length === 0) return "\n\n";
++  const width = Math.max(...rows.map((row) => row.length));
++  const normalized = rows.map((row) => [...row, ...Array(width - row.length).fill("")]);
++  const [header, ...body] = normalized;
++  return `\n\n| ${header.join(" | ")} |\n| ${header.map(() => "---").join(" | ")} |\n${body
++    .map((row) => `| ${row.join(" | ")} |`)
++    .join("\n")}\n\n`;
++};
++
++export function htmlToMarkdown(html: string, baseUrl = ""): { title: string; markdown: string } {
+   const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+   const title = titleMatch ? stripTags(titleMatch[1]) : "";
+ 
+@@ -164,6 +203,29 @@
+   const main = body.match(/<main[\s\S]*?<\/main>/i) || body.match(/<article[\s\S]*?<\/article>/i);
+   body = main ? main[0] : body.replace(/<(nav|header|footer|aside|form)[\s\S]*?<\/\1>/gi, " ");
+ 
++  const tables: string[] = [];
++  body = body.replace(/<table[\s\S]*?<\/table>/gi, (table) => {
++    tables.push(tableToMarkdown(table));
++    return `\n\n\u0001TABLE${tables.length - 1}\u0001\n\n`;
++  });
++  body = body.replace(
++    /<a\b[^>]*href=(["'])([\s\S]*?)\1[^>]*>([\s\S]*?)<\/a>/gi,
++    (_match, _quote, href: string, label: string) => {
++      const text = decodeEntities(stripTags(label)).replace(/\s+/g, " ").trim();
++      const raw = decodeEntities(href).trim();
++      let url = raw;
++      if (baseUrl) {
++        try {
++          url = new URL(raw, baseUrl).href;
++        } catch {
++          url = raw;
++        }
++      }
++      const destination = /[\s()<>]/.test(url) ? `<${url}>` : url;
++      return `[${text || destination}](${destination})`;
++    },
++  );
++
+   body = body
+     .replace(/<h1[^>]*>/gi, "\n\n# ")
+     .replace(/<h2[^>]*>/gi, "\n\n## ")
+@@ -191,7 +253,11 @@
+       out.push(line);
+     }
+   }
+-  return { title, markdown: out.join("\n").trim() };
++  const markdown = out
++    .join("\n")
++    .trim()
++    .replace(/\u0001TABLE(\d+)\u0001/g, (_match, index: string) => tables[Number(index)].trim());
++  return { title, markdown };
+ }
+ 
+ export async function crawlSameOrigin(
+@@ -222,7 +288,7 @@
+       batch.map(async (currentUrl) => {
+         try {
+           const html = currentUrl === start && initialHtml ? initialHtml : await fetchHtml(currentUrl);
+-          const parsed = htmlToMarkdown(html);
++          const parsed = htmlToMarkdown(html, currentUrl);
+           if (parsed.markdown.length < 20) throw new Error("ဖတ်လို့ရတဲ့ စာသား မတွေ့ပါ");
+           const links = extractLinks(html, currentUrl, pathPrefix).filter((link) => new URL(link.url).origin === origin);
+           return {

@@ -1,0 +1,43 @@
+--- /tmp/mmextract-orig/app/(tabs)/index.tsx	2026-12-09 20:32:50.000000000 +0000
++++ mmextract/app/(tabs)/index.tsx	2026-12-09 21:52:41.473518720 +0000
+@@ -203,7 +203,7 @@
+     statusLabel,
+     sourceType: "HTML",
+     sourceUrl: pageUrl,
+-    markdown: htmlToMarkdown(html).markdown,
++    markdown: htmlToMarkdown(html, pageUrl).markdown,
+     links: extractLinks(html, pageUrl),
+     initialHtml: html,
+   };
+@@ -229,10 +229,18 @@
+   const timeout = setTimeout(() => controller.abort(), 12000);
+ 
+   try {
+-    const response = await fetch(url, {
+-      headers: { Accept: "text/html,application/json,text/plain;q=0.9" },
+-      signal: controller.signal,
+-    });
++    let response: Response;
++    try {
++      response = await fetch(url, {
++        headers: { Accept: "text/html,application/json,text/plain;q=0.9" },
++        signal: controller.signal,
++      });
++    } catch {
++      // The browser can be blocked by CORS even when the page is public.
++      // Use the new server fetch route for the starting page as well.
++      const html = await fetchHtml(url);
++      return parseHtml(html, "Server fetch · text/html", url);
++    }
+     const body = await response.text();
+     const contentType = response.headers.get("content-type") || "unknown";
+     const statusLabel = `HTTP ${response.status} · ${contentType.split(";")[0]}`;
+@@ -618,7 +626,7 @@
+         let title = doc.title;
+         if (!markdown) {
+           const html = await fetchHtml(doc.url);
+-          const parsed = htmlToMarkdown(html);
++          const parsed = htmlToMarkdown(html, doc.url);
+           markdown = parsed.markdown;
+           if (parsed.title) title = parsed.title;
+         }
