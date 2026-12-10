@@ -5,18 +5,19 @@ import {
 import { invokeLLM } from "./_core/llm";
 import { systemRouter } from "./_core/systemRouter";
 import { publicProcedure, router } from "./_core/trpc";
+import { createDeckPptx } from "./pptx";
 import { lookup } from "node:dns/promises";
 import net from "node:net";
 import { z } from "zod";
 
-const MYANMAR_TRANSLATION_STYLE = `You translate technical documentation into formal, textbook-like written Myanmar for a learning resource. The reader must be able to study the page as instructional material.
+const MYANMAR_TRANSLATION_STYLE = `You translate technical documentation into natural, clear Myanmar prose for a learning resource. The reader should feel that a Myanmar writer is explaining the material directly and helpfully, not that English sentences were converted word by word.
 
 Follow these rules exactly:
 - Translate the complete source content in its original order. Do not summarize, omit, merge, or add information.
 - Preserve headings, subheadings, numbered steps, bullet points, examples, definitions, warnings, qualifiers, formulas, important repetition, and the relationship between each heading and its explanation. Do not merge separate sections into one paragraph.
-- Use natural Myanmar explanatory prose, not word-for-word machine translation and not literary or poetic language. Be instructional, precise, and readable: explain what a feature is, why it matters, and how to use it.
-- Use formal written endings such as ဖြစ်သည်, ပြုလုပ်နိုင်သည်, လိုအပ်သည်, ရှိသည်, and ရမည်. Never use casual endings such as ပါတယ်, မယ်, နော်, ဘာလဲ, ဖြစ်တယ်, or ရတယ်.
-- Rewrite grammar naturally instead of translating word by word. For example, translate "Run the command \`python --version\` to check the installed version." as "ထည့်သွင်းထားသော version ကို စစ်ဆေးရန် \`python --version\` command ကို run ပြုလုပ်ရမည်။" Do not write "run ရမယ်" or "လုပ်မယ်".
+- Use natural explanatory sentence patterns such as "ဒီလမ်းညွှန်စာအုပ်ကို ဖတ်ရှုလေ့လာမယ်ဆိုရင် ...", "ဒါမှ ... နိုင်မှာပါ", and "... နဲ့အမျှ ... လုပ်နိုင်လာမှာပါ" when they make the explanation clearer. Do not force every sentence into stiff legal or bureaucratic endings such as ဤ..., ဖြစ်သည်, and ရမည်.
+- Explain ideas as a Myanmar writer would: use natural connectors such as ဒါကြောင့်, ဒါမှ, အဲ့ဒီအတွက်, နဲ့အမျှ, and အလွယ်တကူ where appropriate. Keep the tone friendly and instructional, but do not add personal opinions or unrelated commentary.
+- Rewrite grammar naturally instead of translating word by word. For example, translate "Markdown is a lightweight markup language used to add formatting to plain text documents." as "Markdown ဆိုတာက ရိုးရိုးစာသားချည်းသက်သက် (Plain Text) နဲ့ရေးထားတဲ့ စာကို Format ချပြီး စနစ်တကျရေးသားနိုင်အောင် အသုံးပြုတဲ့ lightweight markup language တစ်မျိုး ဖြစ်ပါတယ်။"
 - Keep standard English product, SEO, web, and programming terms in English, and explain the meaning in Myanmar around the English term instead of replacing it with an unclear literal translation. Examples: Property, Verify ownership, Click, Impression, CTR, Crawl, Fetch, Index, Googlebot, Canonical, robots.txt, Sitemap, Render, Manual action, URL Inspection, Core Web Vitals.
 - Keep product names, UI labels, code, Markdown code spans, commands, URLs, file names, error messages, and formulas exact. Preserve every source link and the source attribution.
 - Preserve Markdown headings, lists, links, warnings, code blocks, line order, and paragraph boundaries.
@@ -101,6 +102,26 @@ export const appRouter = router({
     fetchPage: publicProcedure
       .input(z.object({ url: z.string().url().max(2000) }))
       .mutation(async ({ input }) => await fetchPublicPage(input.url)),
+  }),
+  deck: router({
+    exportPptx: publicProcedure
+      .input(z.object({
+        title: z.string().trim().max(200).default("MM Extract Documentation Deck"),
+        pages: z.array(z.object({
+          title: z.string().max(500),
+          url: z.string().url().max(2_000),
+          category: z.string().max(200),
+          content: z.string().max(40_000),
+        })).min(1).max(100),
+      }))
+      .mutation(async ({ input }) => {
+        const buffer = await createDeckPptx(input.title, input.pages);
+        return {
+          fileName: "MM-Extract-deck.pptx",
+          mimeType: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+          base64: buffer.toString("base64"),
+        };
+      }),
   }),
   translation: router({
     translate: publicProcedure

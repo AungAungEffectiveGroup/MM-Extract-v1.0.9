@@ -30,6 +30,15 @@ export async function writeZip(name: string, entries: ZipEntry[]): Promise<strin
   return uri;
 }
 
+/** Write a server-generated binary file from base64 into the app cache. */
+export async function writeBase64File(name: string, base64: string): Promise<string> {
+  const uri = `${LegacyFileSystem.cacheDirectory}${name}`;
+  await LegacyFileSystem.writeAsStringAsync(uri, base64, {
+    encoding: LegacyFileSystem.EncodingType.Base64,
+  });
+  return uri;
+}
+
 /** Open the system share sheet for a file or archive. */
 export async function shareFile(
   uri: string,
@@ -42,6 +51,11 @@ export async function shareFile(
   await Sharing.shareAsync(uri, {
     mimeType,
     dialogTitle: title,
-    UTI: mimeType === "application/zip" ? "public.zip-archive" : "net.daringfireball.markdown",
+    UTI:
+      mimeType === "application/zip"
+        ? "public.zip-archive"
+        : mimeType === "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+          ? "org.openxmlformats.presentationml.presentation"
+          : "net.daringfireball.markdown",
   });
 }

@@ -25,7 +25,8 @@ import {
   type PageDoc,
   type PageLink,
 } from "@/lib/mm-pipeline";
-import { shareFile, writeZip } from "@/lib/mm-files";
+import { shareFile, writeBase64File, writeZip } from "@/lib/mm-files";
+import { createLocalPptx } from "@/lib/mm-pptx";
 import { trpc } from "@/lib/trpc";
 
 type ReviewMode = "archive" | "topics" | "deck";
@@ -400,6 +401,7 @@ export default function HomeScreen() {
   const [deckSelectedUrls, setDeckSelectedUrls] = useState<string[]>([]);
   const styleTranslateMutation = trpc.translation.translate.useMutation();
   const serverFetchMutation = trpc.crawl.fetchPage.useMutation();
+  const deckPptxMutation = trpc.deck.exportPptx.useMutation();
   const serverFetchRef = useRef(serverFetchMutation.mutateAsync);
   serverFetchRef.current = serverFetchMutation.mutateAsync;
   setServerFetchFallback(async (pageUrl) => (await serverFetchRef.current({ url: pageUrl })).html);
@@ -807,6 +809,42 @@ export default function HomeScreen() {
     }
   };
 
+  const exportDeckPptx = async () => {
+    if (selectedDeckDocs.length === 0) {
+      setToast("PowerPoint ထုတ်ရန် Deck Builder တွင် page အနည်းဆုံးတစ်ခု ရွေးချယ်ပါ");
+      return;
+    }
+    try {
+      setToast("PowerPoint deck ပြင်ဆင်နေပါသည်...");
+      const deckInput = {
+        title: content?.title || "MM Extract Documentation Deck",
+        pages: selectedDeckDocs.map((doc) => ({
+          title: doc.title,
+          url: doc.url,
+          category: deckCategoryFor(doc.url),
+          content: doc.translated || doc.markdown,
+        })),
+      };
+      let fileName = "MM-Extract-deck.pptx";
+      let mimeType = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+      let base64: string;
+      try {
+        const result = await deckPptxMutation.mutateAsync(deckInput);
+        fileName = result.fileName;
+        mimeType = result.mimeType;
+        base64 = result.base64;
+      } catch {
+        // Keep export usable while an older production API is still serving the app.
+        base64 = await createLocalPptx(deckInput.title, deckInput.pages);
+      }
+      const uri = await writeBase64File(fileName, base64);
+      await shareFile(uri, "MM Extract PowerPoint Deck (.pptx)", mimeType);
+      setToast(`PowerPoint deck ပြင်ဆင်ပြီးပါပြီ (${selectedDeckDocs.length} pages)`);
+    } catch (exportError) {
+      setToast(`PowerPoint export မအောင်မြင်ပါ — ${exportError instanceof Error ? exportError.message : "ပြန်ကြိုးစားပါ"}`);
+    }
+  };
+
   const renderDocRow = (doc: PageDoc) => {
     const index = docs.indexOf(doc);
     const selected = archiveSelectedUrls.includes(doc.url);
@@ -1170,6 +1208,14 @@ export default function HomeScreen() {
           >
             <Ionicons name="download-outline" size={18} color={palette.paper} />
             <Text style={styles.deckExportText}>Selected pages ကို Deck Outline ZIP ထုတ်မယ်</Text>
+          </Pressable>
+          <Pressable
+            disabled={deckPptxMutation.isPending || selectedDeckDocs.length === 0}
+            onPress={exportDeckPptx}
+            style={({ pressed }) => [styles.deckExportButton, selectedDeckDocs.length === 0 && styles.disabledButton, pressed && styles.pressed]}
+          >
+            {deckPptxMutation.isPending ? <ActivityIndicator size="small" color={palette.paper} /> : <Ionicons name="easel-outline" size={18} color={palette.paper} />}
+            <Text style={styles.deckExportText}>Selected pages ကို PowerPoint (.pptx) ထုတ်မယ်</Text>
           </Pressable>
         </>
         )}
