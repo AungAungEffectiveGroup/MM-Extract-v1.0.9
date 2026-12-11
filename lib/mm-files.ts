@@ -3,7 +3,7 @@ import * as LegacyFileSystem from "expo-file-system/legacy";
 import * as Sharing from "expo-sharing";
 import JSZip from "jszip";
 
-export type ZipEntry = { name: string; content: string };
+export type ZipEntry = { name: string; content?: string; data?: { base64: string } };
 
 /** Write one Markdown file into the app cache. */
 export function writeMarkdown(name: string, content: string): string {
@@ -17,7 +17,10 @@ export function writeMarkdown(name: string, content: string): string {
 /** Create a real ZIP archive containing the manifest and every Markdown page. */
 export async function writeZip(name: string, entries: ZipEntry[]): Promise<string> {
   const zip = new JSZip();
-  for (const entry of entries) zip.file(entry.name, entry.content);
+  for (const entry of entries) {
+    if (entry.data !== undefined) zip.file(entry.name, entry.data.base64, { base64: true });
+    else zip.file(entry.name, entry.content ?? "");
+  }
   const base64 = await zip.generateAsync({
     type: "base64",
     compression: "DEFLATE",

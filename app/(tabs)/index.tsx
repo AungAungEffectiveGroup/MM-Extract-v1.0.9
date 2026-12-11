@@ -13,24 +13,23 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { StatusBar } from "expo-status-bar";
 import {
   composeMarkdown,
-  contentKeyFor,
   crawlSameOrigin,
   findDuplicates,
-  makeTopicResolver,
   extractLinks,
   fetchHtml,
   setServerFetchFallback,
   fileNameFor,
   htmlToMarkdown,
+  intelligentTopicFor,
   type PageDoc,
   type PageLink,
 } from "@/lib/mm-pipeline";
-import { shareFile, writeBase64File, writeZip } from "@/lib/mm-files";
-import { createLocalPptx } from "@/lib/mm-pptx";
+import { shareFile, writeZip } from "@/lib/mm-files";
+import * as LegacyFileSystem from "expo-file-system/legacy";
 import { trpc } from "@/lib/trpc";
 
-type ReviewMode = "archive" | "topics" | "deck";
-type ResultTab = "related" | "translation" | "slides";
+type ReviewMode = "archive" | "topics";
+type ResultTab = "related";
 
 type ExtractedContent = {
   title: string;
@@ -388,7 +387,6 @@ export default function HomeScreen() {
   const [urlTouched, setUrlTouched] = useState(false);
   const [toast, setToast] = useState("");
   const [docs, setDocs] = useState<PageDoc[]>([]);
-  const [isProcessing, setIsProcessing] = useState(false);
   const [progressText, setProgressText] = useState("");
   const [reviewQuery, setReviewQuery] = useState("");
   const [visibleDocCount, setVisibleDocCount] = useState(50);
@@ -398,10 +396,7 @@ export default function HomeScreen() {
   const docsRef = useRef<PageDoc[]>([]);
   const cancelRef = useRef(false);
   const [archiveSelectedUrls, setArchiveSelectedUrls] = useState<string[]>([]);
-  const [deckSelectedUrls, setDeckSelectedUrls] = useState<string[]>([]);
-  const styleTranslateMutation = trpc.translation.translate.useMutation();
   const serverFetchMutation = trpc.crawl.fetchPage.useMutation();
-  const deckPptxMutation = trpc.deck.exportPptx.useMutation();
   const serverFetchRef = useRef(serverFetchMutation.mutateAsync);
   serverFetchRef.current = serverFetchMutation.mutateAsync;
   setServerFetchFallback(async (pageUrl) => (await serverFetchRef.current({ url: pageUrl })).html);
@@ -433,10 +428,9 @@ export default function HomeScreen() {
 
   const topics = useMemo(() => {
     const groups = new Map<string, PageDoc[]>();
-    const topicOf = makeTopicResolver(docs.filter((d) => d.status !== "error").map((d) => d.url));
     for (const doc of docs) {
       if (doc.status === "error" && !doc.markdown) continue;
-      const topic = topicOf(doc.url);
+      const topic = intelligentTopicFor(doc);
       groups.set(topic, [...(groups.get(topic) ?? []), doc]);
     }
     return Array.from(groups.entries()).map(([topic, list]) => ({
@@ -447,44 +441,12 @@ export default function HomeScreen() {
     }));
   }, [docs, dupMap]);
 
-  const deckAnalysis = useMemo(() => {
-    const fingerprints = new Set<string>();
-    const recommended: PageDoc[] = [];
-    const excluded: { doc: PageDoc; reason: string }[] = [];
-    const duplicates: PageDoc[] = [];
-    for (const doc of docs) {
-      const reason = deckExclusionReasonFor(doc);
-      if (reason) {
-        excluded.push({ doc, reason });
-      } else {
-        const fingerprint = documentFingerprintFor(doc);
-        if (fingerprints.has(fingerprint)) {
-          duplicates.push(doc);
-          excluded.push({ doc, reason: "တူညီသောအကြောင်းအရာ ထပ်နေပါသည်" });
-        } else {
-          fingerprints.add(fingerprint);
-          recommended.push(doc);
-        }
-      }
-    }
-    return { recommended, excluded, duplicates };
-  }, [docs]);
 
   const selectedArchiveDocs = useMemo(
     () => docs.filter((doc) => archiveSelectedUrls.includes(doc.url)),
     [docs, archiveSelectedUrls],
   );
 
-  const selectedDeckDocs = useMemo(
-    () => docs.filter((doc) => deckSelectedUrls.includes(doc.url)),
-    [docs, deckSelectedUrls],
-  );
-
-  const deckFilteredDocs = useMemo(() => {
-    const query = reviewQuery.trim().toLowerCase();
-    if (!query) return deckAnalysis.recommended;
-    return deckAnalysis.recommended.filter((doc) => `${doc.title} ${doc.url}`.toLowerCase().includes(query));
-  }, [deckAnalysis.recommended, reviewQuery]);
 
   const runExtraction = async (useSample = false) => {
     setUrlTouched(true);
@@ -492,13 +454,12 @@ export default function HomeScreen() {
     setToast("");
     setReviewMode("archive");
     setArchiveSelectedUrls([]);
-    setDeckSelectedUrls([]);
     if (useSample) {
       setReviewQuery("");
       setVisibleDocCount(50);
       setContent(SAMPLE_CONTENT);
       setDocs([
-        { url: "sample", title: SAMPLE_CONTENT.title, markdown: SAMPLE_CONTENT.text, translated: "", status: "pending" },
+        { url: "sample", title: SAMPLE_CONTENT.title, markdown: SAMPLE_CONTENT.text, translated: "", status: "done" },
       ]);
       setError(null);
       setToast("Sample content ကို Review အတွက် ပြင်ဆင်ပြီးပါပြီ");
@@ -521,12 +482,14 @@ export default function HomeScreen() {
     setVisibleDocCount(50);
     try {
       const result = await extractFromUrl(url.trim());
-      const makeDoc = (page: { url: string; title: string; markdown: string }): PageDoc => ({
+      const makeDoc = (page: { url: string; title: string; markdown: string; assets?: PageDoc["assets"] }): PageDoc => ({
         url: page.url,
         title: page.title,
         markdown: page.markdown,
         translated: "",
-        status: "pending",
+        status: "done",
+        assets: page.assets ?? [],
+        isDynamic: Boolean(page.assets?.length),
       });
       const crawl = result.sourceType === "HTML"
           ? await crawlSameOrigin(url.trim(), ({ visited, queued, currentUrl }) => {
@@ -546,7 +509,8 @@ export default function HomeScreen() {
         title: result.title,
         markdown: result.markdown || result.text,
         translated: "",
-        status: "pending" as const,
+        status: "done" as const,
+        assets: [],
       }];
       const failedDocs = crawl?.failures.map((failure) => ({
         url: failure.url,
@@ -576,93 +540,6 @@ export default function HomeScreen() {
 
   const updateDoc = (index: number, patch: Partial<PageDoc>) =>
     setDocs((prev) => prev.map((doc, i) => (i === index ? { ...doc, ...patch } : doc)));
-
-  // Translate ONLY the pages in targetUrls (never the whole site by accident).
-  // Duplicate pages reuse an existing translation instead of calling the model again.
-  const processAll = async (targetUrls: string[]) => {
-    if (isProcessing || docsRef.current.length === 0) return;
-    const targets = docsRef.current
-      .map((doc, index) => ({ doc, index }))
-      .filter(({ doc }) => targetUrls.includes(doc.url));
-    if (targets.length === 0) {
-      setToast("ဘာသာပြန်ရန် page အနည်းဆုံးတစ်ခု ရွေးချယ်ပါ");
-      return;
-    }
-    cancelRef.current = false;
-    setIsProcessing(true);
-    setExported(false);
-    setToast("");
-    const total = targets.length;
-    let okCount = 0;
-    let failCount = 0;
-    let reused = 0;
-    let skippedDup = 0;
-    for (let step = 0; step < total; step++) {
-      if (cancelRef.current) break;
-      const i = docsRef.current.findIndex((d) => d.url === targets[step].doc.url);
-      if (i < 0) continue;
-      const doc = docsRef.current[i];
-      if (doc.status === "done") {
-        okCount += 1;
-        continue;
-      }
-      const key = contentKeyFor(doc.markdown);
-      const twin = key.length >= 40
-        ? docsRef.current.find((d) => d.url !== doc.url && d.status === "done" && contentKeyFor(d.markdown) === key)
-        : undefined;
-      if (twin) {
-        updateDoc(i, { translated: twin.translated, status: "done", error: undefined });
-        okCount += 1;
-        reused += 1;
-        continue;
-      }
-      // Duplicate of a page that is also selected: skip it (the original gets translated).
-      if (dupMap.has(doc.url) && targetUrls.includes(dupMap.get(doc.url)!)) {
-        skippedDup += 1;
-        continue;
-      }
-      setProgressText(`${step + 1}/${total} · ${doc.title.slice(0, 36)}`);
-      updateDoc(i, { status: "working", error: undefined });
-      try {
-        let markdown = doc.markdown;
-        let title = doc.title;
-        if (!markdown) {
-          const html = await fetchHtml(doc.url);
-          const parsed = htmlToMarkdown(html, doc.url);
-          markdown = parsed.markdown;
-          if (parsed.title) title = parsed.title;
-        }
-        if (markdown.length < 20) throw new Error("ဖတ်လို့ရတဲ့ စာသား မတွေ့ပါ");
-        const chunks = splitMarkdownForTranslation(markdown);
-        const translatedParts: string[] = [];
-        for (const chunk of chunks) {
-          if (cancelRef.current) throw new Error("ရပ်လိုက်သည်");
-          translatedParts.push((await styleTranslateMutation.mutateAsync({ text: chunk })).text);
-        }
-        updateDoc(i, { title, markdown, translated: translatedParts.join("\n\n"), status: "done" });
-        okCount += 1;
-      } catch (processError) {
-        if (cancelRef.current) {
-          updateDoc(i, { status: "pending", error: undefined });
-        } else {
-          failCount += 1;
-          updateDoc(i, {
-            status: "error",
-            error: processError instanceof Error ? processError.message : "Unknown error",
-          });
-        }
-      }
-    }
-    const stopped = cancelRef.current;
-    setIsProcessing(false);
-    setProgressText("");
-    setToast(
-      `${stopped ? "ရပ်လိုက်သည် · " : ""}ဘာသာပြန်ပြီး ${okCount} ခု` +
-        (reused ? ` (ထပ်နေလို့ ပြန်သုံး ${reused})` : "") +
-        (skippedDup ? ` · duplicate ကျော် ${skippedDup}` : "") +
-        (failCount ? ` · မအောင်မြင် ${failCount} ခု` : ""),
-    );
-  };
 
   const toggleUrls = (urls: string[]) =>
     setArchiveSelectedUrls((current) => {
@@ -696,27 +573,54 @@ export default function HomeScreen() {
     setArchiveSelectedUrls(docs.filter((d) => d.status !== "error" && !dupMap.has(d.url)).map((d) => d.url));
   };
 
+  const downloadAsset = async (assetUrl: string): Promise<{ base64: string } | null> => {
+    try {
+      const target = `${LegacyFileSystem.cacheDirectory}mmextract-${Date.now()}-${Math.random().toString(16).slice(2)}.bin`;
+      const result = await LegacyFileSystem.downloadAsync(assetUrl, target);
+      const base64 = await LegacyFileSystem.readAsStringAsync(result.uri, { encoding: LegacyFileSystem.EncodingType.Base64 });
+      await LegacyFileSystem.deleteAsync(result.uri, { idempotent: true });
+      return { base64 };
+    } catch {
+      return null;
+    }
+  };
+
+  const buildZipEntries = async (list: PageDoc[], root = "") => {
+    const entries: { name: string; content?: string; data?: { base64: string } }[] = [];
+    const failedAssets: string[] = [];
+    for (const [index, doc] of list.entries()) {
+      const pageName = fileNameFor(doc.url, index + 1);
+      entries.push({ name: `${root}${pageName}`, content: composeMarkdown(doc) });
+      for (const asset of doc.assets ?? []) {
+        const safe = asset.name || `asset-${Date.now()}`;
+        const data = await downloadAsset(asset.url);
+        if (data) entries.push({ name: `${root}assets/${pageName.replace(/\.md$/, "")}/${safe}`, data });
+        else failedAssets.push(`${doc.url} -> ${asset.url}`);
+      }
+    }
+    return { entries, failedAssets };
+  };
+
   const exportTopics = async (topicNames: string[], fileName: string) => {
     const picked = topics.filter((t) => topicNames.includes(t.topic));
-    const entries: { name: string; content: string }[] = [];
-    for (const t of picked) {
-      t.docs
-        .filter((d) => d.status === "done" && !dupMap.has(d.url))
-        .forEach((d, i) => entries.push({ name: `${t.topic}/${fileNameFor(d.url, i + 1)}`, content: composeMarkdown(d) }));
-    }
-    if (entries.length === 0) {
-      setToast("Export လုပ်ရန် ဘာသာပြန်ပြီးသား page မရှိသေးပါ — အရင် ဘာသာပြန်ပါ");
+    const selected = picked.flatMap((t) => t.docs.filter((d) => d.status !== "error" && !dupMap.has(d.url)));
+    if (selected.length === 0) {
+      setToast("Export လုပ်ရန် Topic/Chapter အနည်းဆုံးတစ်ခု ရွေးချယ်ပါ");
       return;
     }
-    const manifest = [
-      "# MM Extract topic export",
-      "",
-      ...picked.map((t) => `- ${t.topic}: ${entries.filter((e) => e.name.startsWith(`${t.topic}/`)).length} pages`),
-    ].join("\n");
+    const allEntries: { name: string; content?: string; data?: { base64: string } }[] = [];
+    const failedAssets: string[] = [];
+    for (const topic of picked) {
+      const result = await buildZipEntries(topic.docs.filter((d) => selected.includes(d)), `${topic.topic}/`);
+      allEntries.push(...result.entries);
+      failedAssets.push(...result.failedAssets);
+    }
+    const manifest = ["# MM Extract Topic/Chapter export", "", `- Topics: ${picked.length}`, `- Pages: ${selected.length}`, `- Dynamic assets: ${selected.reduce((n, d) => n + (d.assets?.length ?? 0), 0)}`, "", "## Selected topics", ...picked.map((t) => `- ${t.topic}: ${t.docs.length} pages`), ...(failedAssets.length ? ["", "## Assets not downloaded", ...failedAssets.map((x) => `- ${x}`)] : [])].join("\n");
     try {
-      const uri = await writeZip(fileName, [{ name: "000-manifest.md", content: manifest }, ...entries]);
+      const uri = await writeZip(fileName, [{ name: "000-manifest.md", content: manifest }, ...allEntries]);
       await shareFile(uri, fileName, "application/zip");
-      setToast(`${picked.length} topic · ${entries.length} page ZIP ပြင်ဆင်ပြီးပါပြီ`);
+      setExported(true);
+      setToast(`${picked.length} Topic/Chapter · ${selected.length} page · asset ${selected.reduce((n, d) => n + (d.assets?.length ?? 0), 0)} ခု ZIP ပြင်ဆင်ပြီးပါပြီ`);
     } catch (exportError) {
       setToast(`ZIP export မအောင်မြင်ပါ — ${exportError instanceof Error ? exportError.message : "ပြန်ကြိုးစားပါ"}`);
     }
@@ -724,125 +628,26 @@ export default function HomeScreen() {
 
   const shareDocs = async (list: PageDoc[], fileName: string, label: string) => {
     const failed = docs.filter((doc) => doc.status === "error");
-    const manifest = [
-      "# MM Extract crawl manifest",
-      "",
-      `- Source domain: ${new URL(url.trim()).origin}`,
-      `- Crawled pages: ${list.length}`,
-      `- Failed pages: ${failed.length}`,
-      "- Translation style: formal Myanmar written prose; full source content preserved",
-      "",
-      "## Files",
-      "",
-      ...list.map((doc, index) => `- ${fileNameFor(doc.url, index + 1)} — ${doc.title}`),
-      ...(failed.length ? ["", "## Failed pages", "", ...failed.map((doc) => `- ${doc.url} — ${doc.error ?? "Unknown error"}`)] : []),
-    ].join("\n");
-    const entries = [
-      { name: "000-manifest.md", content: manifest },
-      ...list.map((doc, index) => ({ name: fileNameFor(doc.url, index + 1), content: composeMarkdown(doc) })),
-    ];
+    const built = await buildZipEntries(list);
+    const manifest = ["# MM Extract crawl manifest", "", `- Source: ${url.trim()}`, `- Crawled pages: ${list.length}`, `- Failed pages: ${failed.length}`, `- Dynamic assets: ${list.reduce((n, d) => n + (d.assets?.length ?? 0), 0)}`, "", "## Files", ...list.map((doc, index) => `- ${fileNameFor(doc.url, index + 1)} — ${doc.title}`), ...(built.failedAssets.length ? ["", "## Assets not downloaded", ...built.failedAssets.map((x) => `- ${x}`)] : [])].join("\n");
     try {
-      const uri = await writeZip(fileName, entries);
+      const uri = await writeZip(fileName, [{ name: "000-manifest.md", content: manifest }, ...built.entries]);
       await shareFile(uri, label, "application/zip");
       setExported(true);
-      setToast(`ZIP ဖိုင် ပြင်ဆင်ပြီးပါပြီ (${list.length} page + manifest)`);
+      setToast(`ZIP ဖိုင် ပြင်ဆင်ပြီးပါပြီ (${list.length} page + asset manifest)`);
     } catch (exportError) {
-      setToast(
-        `ZIP export မအောင်မြင်ပါ — ${exportError instanceof Error ? exportError.message : "ပြန်ကြိုးစားပါ"}`,
-      );
+      setToast(`ZIP export မအောင်မြင်ပါ — ${exportError instanceof Error ? exportError.message : "ပြန်ကြိုးစားပါ"}`);
     }
   };
 
   const handleExport = async () => {
     if (!content) return;
-    const done = docs.filter((doc) => doc.status === "done");
+    const done = docs.filter((doc) => doc.status !== "error" && doc.markdown);
     if (done.length === 0) {
-      setToast("အရင်ဆုံး 'အပြည့်အစုံ ဘာသာပြန်မယ်' ကို နှိပ်ပါ");
+      setToast("Export လုပ်ရန် content မတွေ့ပါ");
       return;
     }
     await shareDocs(done, "MM-Extract-all.zip", "MM Extract (.zip)");
-  };
-
-  const exportDeckOutline = async () => {
-    if (selectedDeckDocs.length === 0) {
-      setToast("Deck Builder တွင် page အနည်းဆုံးတစ်ခု ရွေးချယ်ပါ");
-      return;
-    }
-    const grouped = selectedDeckDocs.reduce<Record<string, PageDoc[]>>((groups, doc) => {
-      const category = deckCategoryFor(doc.url);
-      groups[category] = [...(groups[category] ?? []), doc];
-      return groups;
-    }, {});
-    const outline = [
-      "# MM Extract Deck outline",
-      "",
-      `- Selected pages: ${selectedDeckDocs.length}`,
-      "- Archive: Full crawl Markdown files remain available separately",
-      "- Selection rule: user-selected recommended pages; index, short, error, and duplicate pages are excluded from this outline",
-      "",
-      ...Object.entries(grouped).flatMap(([category, categoryDocs]) => [
-        `## ${category}`,
-        "",
-        ...categoryDocs.flatMap((doc, index) => [
-          `### ${index + 1}. ${doc.title}`,
-          `- Source: ${doc.url}`,
-          `- Status: ${doc.status}`,
-          "",
-          doc.translated || doc.markdown.slice(0, 1800),
-          "",
-        ]),
-      ]),
-    ].join("\n");
-    const entries = [
-      { name: "000-deck-outline.md", content: outline },
-      ...selectedDeckDocs.map((doc, index) => ({
-        name: fileNameFor(doc.url, index + 1),
-        content: composeMarkdown(doc),
-      })),
-    ];
-    try {
-      const uri = await writeZip("MM-Extract-deck-outline.zip", entries);
-      await shareFile(uri, "MM Extract Deck Outline (.zip)", "application/zip");
-      setToast(`Deck Outline ZIP ပြင်ဆင်ပြီးပါပြီ (${selectedDeckDocs.length} pages)`);
-    } catch (exportError) {
-      setToast(`Deck Outline export မအောင်မြင်ပါ — ${exportError instanceof Error ? exportError.message : "ပြန်ကြိုးစားပါ"}`);
-    }
-  };
-
-  const exportDeckPptx = async () => {
-    if (selectedDeckDocs.length === 0) {
-      setToast("PowerPoint ထုတ်ရန် Deck Builder တွင် page အနည်းဆုံးတစ်ခု ရွေးချယ်ပါ");
-      return;
-    }
-    try {
-      setToast("PowerPoint deck ပြင်ဆင်နေပါသည်...");
-      const deckInput = {
-        title: content?.title || "MM Extract Documentation Deck",
-        pages: selectedDeckDocs.map((doc) => ({
-          title: doc.title,
-          url: doc.url,
-          category: deckCategoryFor(doc.url),
-          content: doc.translated || doc.markdown,
-        })),
-      };
-      let fileName = "MM-Extract-deck.pptx";
-      let mimeType = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
-      let base64: string;
-      try {
-        const result = await deckPptxMutation.mutateAsync(deckInput);
-        fileName = result.fileName;
-        mimeType = result.mimeType;
-        base64 = result.base64;
-      } catch {
-        // Keep export usable while an older production API is still serving the app.
-        base64 = await createLocalPptx(deckInput.title, deckInput.pages);
-      }
-      const uri = await writeBase64File(fileName, base64);
-      await shareFile(uri, "MM Extract PowerPoint Deck (.pptx)", mimeType);
-      setToast(`PowerPoint deck ပြင်ဆင်ပြီးပါပြီ (${selectedDeckDocs.length} pages)`);
-    } catch (exportError) {
-      setToast(`PowerPoint export မအောင်မြင်ပါ — ${exportError instanceof Error ? exportError.message : "ပြန်ကြိုးစားပါ"}`);
-    }
   };
 
   const renderDocRow = (doc: PageDoc) => {
@@ -869,11 +674,11 @@ export default function HomeScreen() {
           <Text style={styles.relatedIndex}>{String(index + 1).padStart(3, "0")}</Text>
           <Text style={styles.relatedText} numberOfLines={2}>{index === 0 ? `Main · ${doc.title}` : doc.title}</Text>
           <Text style={styles.relatedUrl} numberOfLines={1}>{doc.url}</Text>
-          <Text style={styles.relatedStatus}>{doc.status === "done" ? "ဘာသာပြန်ပြီး" : doc.status === "working" ? "လုပ်ဆောင်နေသည်" : doc.status === "error" ? "မအောင်မြင်" : "စောင့်ဆိုင်းနေသည်"}</Text>
+          <Text style={styles.relatedStatus}>{doc.status === "error" ? "မအောင်မြင်" : doc.assets?.length ? `dynamic assets ${doc.assets.length} ခု` : "ဖတ်ပြီး"}</Text>
           {original ? <Text style={[styles.relatedStatus, { color: palette.red }]}>Duplicate · #{String(originalIndex + 1).padStart(3, "0")} နဲ့ တူသည်</Text> : null}
           {doc.status === "error" ? <Text style={styles.tabBodyMeta}>{doc.error}</Text> : null}
         </View>
-        {doc.status === "done" ? (
+        {doc.status !== "error" ? (
           <Pressable
             onPress={() => shareDocs([doc], `${fileNameFor(doc.url, index + 1).replace(/\.md$/, "")}.zip`, doc.title)}
             hitSlop={12}
@@ -885,339 +690,38 @@ export default function HomeScreen() {
     );
   };
 
-  const stopButton = isProcessing ? (
-    <Pressable onPress={() => { cancelRef.current = true; }} style={({ pressed }) => [styles.deckClearButton, { marginTop: 10, paddingVertical: 12 }, pressed && styles.pressed]}>
-      <Text style={[styles.deckClearText, { color: palette.red }]}>ရပ်မယ် (Stop)</Text>
-    </Pressable>
-  ) : null;
-
   const renderTabContent = () => {
     if (!content) return null;
-    if (activeTab === "translation") {
-      return (
-        <View style={styles.tabBody}>
-          <View style={styles.translationHeader}>
-            <View style={styles.translationIcon}>
-              <Text style={styles.translationIconText}>က</Text>
-            </View>
-            <View style={styles.translationHeaderCopy}>
-              <Text style={styles.tabBodyTitle}>Myanmar translation</Text>
-              <Text style={styles.tabBodyMeta}>မြန်မာဘာသာဖြင့် ရှင်းလင်းတင်ပြထားသည်</Text>
-            </View>
-          </View>
-          <Text style={styles.tabBodyText}>
-            {docs[0]?.status === "done" ? docs[0].translated : content.text}
-          </Text>
-          {docs[0]?.status !== "done" ? (
-            <Pressable
-              disabled={isProcessing || isExtracting}
-              onPress={() => processAll(docs[0] ? [docs[0].url] : [])}
-              style={({ pressed }) => [styles.extractButton, { marginTop: 14, alignSelf: "flex-start" }, pressed && styles.pressed, isProcessing && styles.disabledButton]}
-            >
-              {isProcessing ? <ActivityIndicator size="small" color={palette.paper} /> : null}
-              <Text style={styles.extractButtonText}>{isProcessing ? progressText || "အပြည့်အစုံ ဘာသာပြန်နေသည်" : "အပြည့်အစုံ မြန်မာလို ဘာသာပြန်မယ်"}</Text>
-            </Pressable>
-          ) : null}
-          <View style={styles.tipRow}>
-            <Ionicons name="sparkles-outline" size={17} color={palette.blue} />
-            <Text style={styles.tipText}>အဓိကအချက်တွေကို slide အဖြစ် ပြောင်းရန် အဆင်သင့်</Text>
-          </View>
-        </View>
-      );
-    }
-    if (activeTab === "slides") {
-      return (
-        <View style={styles.tabBody}>
-          <Text style={styles.tabBodyTitle}>PowerPoint-ready outline</Text>
-          <Text style={styles.tabBodyMeta}>Slide sequence အဖြစ် စီစဉ်ထားသော အကြောင်းအရာ</Text>
-          <View style={styles.slideList}>
-            {content.headings.slice(0, 4).map((heading, index) => (
-              <View key={`${heading}-${index}`} style={styles.slideRow}>
-                <View style={styles.slideNumber}>
-                  <Text style={styles.slideNumberText}>{String(index + 1).padStart(2, "0")}</Text>
-                </View>
-                <Text style={styles.slideTitle}>{heading}</Text>
-                <Ionicons name="arrow-forward" size={16} color={palette.blue} />
-              </View>
-            ))}
-          </View>
-        </View>
-      );
-    }
     return (
       <View style={styles.tabBody}>
-        <Text style={styles.tabBodyTitle}>Related pages</Text>
-        <Text style={styles.tabBodyMeta}>
-          {docs.length > 1 ? `Same-domain page ${docs.length - 1} ခုနှင့် main page ကို တွေ့ပါပြီ` : "ဆက်စပ် page မတွေ့ပါ"}
-        </Text>
+        <Text style={styles.tabBodyTitle}>Topics / Chapters</Text>
+        <Text style={styles.tabBodyMeta}>{docs.length > 1 ? `${docs.length} pages ကို content အလိုက် ခွဲထားပါပြီ` : "ရွေးချယ်ရန် page တစ်ခုတည်းရှိပါသည်"}</Text>
         <View style={styles.reviewModeRow}>
-          <Pressable
-            onPress={() => setReviewMode("archive")}
-            style={[styles.reviewModeButton, reviewMode === "archive" && styles.reviewModeButtonActive]}
-          >
-            <Text style={[styles.reviewModeText, reviewMode === "archive" && styles.reviewModeTextActive]}>Full Archive</Text>
-          </Pressable>
-          <Pressable
-            onPress={() => setReviewMode("topics")}
-            style={[styles.reviewModeButton, reviewMode === "topics" && styles.reviewModeButtonActive]}
-          >
-            <Text style={[styles.reviewModeText, reviewMode === "topics" && styles.reviewModeTextActive]}>Topics</Text>
-          </Pressable>
-          <Pressable
-            onPress={() => setReviewMode("deck")}
-            style={[styles.reviewModeButton, reviewMode === "deck" && styles.reviewModeButtonActive]}
-          >
-            <Text style={[styles.reviewModeText, reviewMode === "deck" && styles.reviewModeTextActive]}>Deck Builder</Text>
-          </Pressable>
+          {(["archive", "topics"] as ReviewMode[]).map((mode) => (
+            <Pressable key={mode} onPress={() => setReviewMode(mode)} style={[styles.reviewModeButton, reviewMode === mode && styles.reviewModeButtonActive]}>
+              <Text style={[styles.reviewModeText, reviewMode === mode && styles.reviewModeTextActive]}>{mode === "archive" ? "Full Archive" : "Topics / Chapters"}</Text>
+            </Pressable>
+          ))}
         </View>
         {reviewMode === "archive" ? (
-        <>
-        <View style={styles.reviewStatsRow}>
-          <Text style={styles.reviewStatsText}>{docs.length} pages · ပြထား {Math.min(visibleDocCount, visibleDocs.length)} ခု</Text>
-          <Text style={styles.reviewStatsText}>ပြီးစီး {docs.filter((doc) => doc.status === "done").length}</Text>
-          <Text style={styles.reviewStatsText}>ရွေးထား {selectedArchiveDocs.length} ခု</Text>
-        </View>
-        <TextInput
-          value={reviewQuery}
-          onChangeText={(value) => {
-            setReviewQuery(value);
-            setVisibleDocCount(50);
-          }}
-          placeholder="Title, URL သို့မဟုတ် status ဖြင့် ရှာပါ"
-          placeholderTextColor="#9A9EAC"
-          autoCapitalize="none"
-          autoCorrect={false}
-          style={styles.reviewSearchInput}
-        />
-        <View style={styles.deckActionRow}>
-          <Pressable onPress={checkDuplicates} style={({ pressed }) => [styles.deckActionButton, dupOnly && { backgroundColor: palette.yellowSoft }, pressed && styles.pressed]}>
-            <Text style={styles.deckActionText}>{dupOnly ? "Page အားလုံးပြမယ်" : `Duplicate စစ်မယ် (${dupMap.size})`}</Text>
-          </Pressable>
-          <Pressable onPress={removeDuplicates} style={({ pressed }) => [styles.deckActionButton, pressed && styles.pressed]}>
-            <Text style={styles.deckActionText}>Duplicate ဖယ်မယ်</Text>
-          </Pressable>
-        </View>
-        <View style={styles.deckActionRow}>
-          <Pressable onPress={() => setArchiveSelectedUrls(visibleDocs.map((doc) => doc.url))} style={({ pressed }) => [styles.deckActionButton, pressed && styles.pressed]}>
-            <Text style={styles.deckActionText}>ပြထားသမျှ ရွေးမယ်</Text>
-          </Pressable>
-          <Pressable onPress={selectNonDuplicates} style={({ pressed }) => [styles.deckActionButton, pressed && styles.pressed]}>
-            <Text style={styles.deckActionText}>Duplicate မပါ အားလုံးရွေးမယ်</Text>
-          </Pressable>
-          <Pressable onPress={() => setArchiveSelectedUrls([])} style={({ pressed }) => [styles.deckClearButton, pressed && styles.pressed]}>
-            <Text style={styles.deckClearText}>ဖယ်မယ်</Text>
-          </Pressable>
-        </View>
-        <Pressable
-          disabled={isProcessing || isExtracting || selectedArchiveDocs.length === 0}
-          onPress={() => processAll(archiveSelectedUrls)}
-          style={({ pressed }) => [styles.deckTranslateButton, (isProcessing || selectedArchiveDocs.length === 0) && styles.disabledButton, pressed && styles.pressed]}
-        >
-          {isProcessing ? <ActivityIndicator size="small" color={palette.blue} /> : null}
-          <Text style={styles.deckTranslateText}>{isProcessing ? progressText || "ဘာသာပြန်နေသည်" : `ရွေးထားသော ${selectedArchiveDocs.length} ခုကိုသာ ဘာသာပြန်မယ်`}</Text>
-        </Pressable>
-        {stopButton}
-        <View style={styles.relatedList}>{visibleDocs.slice(0, visibleDocCount).map(renderDocRow)}</View>
-        {visibleDocs.length > visibleDocCount ? (
-          <Pressable
-            onPress={() => setVisibleDocCount((count) => count + 50)}
-            style={({ pressed }) => [styles.showMoreButton, pressed && styles.pressed]}
-          >
-            <Text style={styles.showMoreText}>နောက်ထပ် 50 pages ပြမယ် ({visibleDocCount}/{visibleDocs.length})</Text>
-          </Pressable>
-        ) : null}
-        {visibleDocs.length === 0 ? <Text style={styles.emptyReviewText}>{dupOnly ? "Duplicate မတွေ့ပါ။" : "ရှာဖွေမှုနှင့် ကိုက်ညီသော page မတွေ့ပါ။"}</Text> : null}
-        </>
-        ) : reviewMode === "topics" ? (
-        <>
-        <View style={styles.deckSummaryCard}>
-          <Text style={styles.deckSummaryTitle}>Topic အလိုက် ဘာသာပြန် / Export</Text>
-          <Text style={styles.deckSummaryText}>Topic တစ်ခုချင်း (သို့) အများကို ရွေးပြီး ဘာသာပြန်နိုင်ပါသည်။ Export လုပ်ရင် topic တစ်ခုစီကို folder တစ်ခုစီဖြင့် ZIP ထုတ်ပေးပါမယ်။ Duplicate page တွေ မပါပါ။</Text>
-          <View style={styles.reviewStatsRow}>
-            <Text style={styles.reviewStatsText}>Topic {topics.length} ခု</Text>
-            <Text style={styles.reviewStatsText}>ရွေးထား {selectedArchiveDocs.length} page</Text>
-            <Text style={styles.reviewStatsText}>Duplicate {dupMap.size}</Text>
-          </View>
-        </View>
-        <View style={styles.deckActionRow}>
-          <Pressable onPress={() => toggleUrls(topics.flatMap((t) => t.docs.filter((d) => !dupMap.has(d.url)).map((d) => d.url)))} style={({ pressed }) => [styles.deckActionButton, pressed && styles.pressed]}>
-            <Text style={styles.deckActionText}>Topic အားလုံး ရွေး / ဖယ်</Text>
-          </Pressable>
-        </View>
-        <Pressable
-          disabled={isProcessing || selectedArchiveDocs.length === 0}
-          onPress={() => processAll(archiveSelectedUrls)}
-          style={({ pressed }) => [styles.deckTranslateButton, (isProcessing || selectedArchiveDocs.length === 0) && styles.disabledButton, pressed && styles.pressed]}
-        >
-          {isProcessing ? <ActivityIndicator size="small" color={palette.blue} /> : null}
-          <Text style={styles.deckTranslateText}>{isProcessing ? progressText || "ဘာသာပြန်နေသည်" : `ရွေးထားသော ${selectedArchiveDocs.length} page ကို ဘာသာပြန်မယ်`}</Text>
-        </Pressable>
-        {stopButton}
-        <Pressable
-          disabled={selectedArchiveDocs.length === 0}
-          onPress={() => exportTopics(topics.filter((t) => t.docs.some((d) => archiveSelectedUrls.includes(d.url))).map((t) => t.topic), "MM-Extract-topics.zip")}
-          style={({ pressed }) => [styles.deckExportButton, selectedArchiveDocs.length === 0 && styles.disabledButton, pressed && styles.pressed]}
-        >
-          <Ionicons name="download-outline" size={18} color={palette.paper} />
-          <Text style={styles.deckExportText}>ရွေးထားသော topic များကို ZIP ထုတ်မယ် (folder အလိုက်)</Text>
-        </Pressable>
-        <View style={styles.relatedList}>
-          {topics.map((t) => {
-            const urls = t.docs.filter((d) => !dupMap.has(d.url)).map((d) => d.url);
-            const allOn = urls.length > 0 && urls.every((u) => archiveSelectedUrls.includes(u));
-            const open = expandedTopics.includes(t.topic);
-            return (
-              <View key={t.topic} style={{ borderBottomWidth: 1, borderBottomColor: "#EFF0F3", paddingVertical: 10 }}>
-                <Pressable
-                  accessibilityRole="checkbox"
-                  accessibilityState={{ checked: allOn }}
-                  onPress={() => toggleUrls(urls)}
-                  style={({ pressed }) => [
-                    { flexDirection: "row", alignItems: "center", gap: 12, minHeight: 64, borderRadius: 14, paddingHorizontal: 14, paddingVertical: 10, backgroundColor: allOn ? palette.blueSoft : "#F7F7F9", borderWidth: 1, borderColor: allOn ? "#BFD1FF" : "transparent" },
-                    pressed && styles.pressed,
-                  ]}
-                >
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.relatedText} numberOfLines={1}>{t.topic}</Text>
-                    <Text style={styles.relatedStatus}>{t.docs.length} pages · ပြီး {t.done}{t.dupes ? ` · duplicate ${t.dupes}` : ""}</Text>
-                  </View>
-                  <View
-                    style={{ minWidth: 112, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", flexDirection: "row", gap: 6, paddingHorizontal: 14, backgroundColor: allOn ? palette.blue : "#E4E7EF" }}
-                  >
-                    <Ionicons name={allOn ? "checkmark" : "add"} size={20} color={allOn ? palette.paper : palette.blue} />
-                    <Text style={{ color: allOn ? palette.paper : "#3557A2", fontSize: 13, fontWeight: "900" }}>{allOn ? "ရွေးထားပြီး" : "ရွေးမယ်"}</Text>
-                  </View>
-                  <Pressable
-                    hitSlop={14}
-                    onPress={() => setExpandedTopics((cur) => (open ? cur.filter((x) => x !== t.topic) : [...cur, t.topic]))}
-                    style={{ width: 40, height: 44, alignItems: "center", justifyContent: "center" }}
-                  >
-                    <Ionicons name={open ? "chevron-up" : "chevron-down"} size={26} color={palette.mutedDark} />
-                  </Pressable>
-                </Pressable>
-                <View style={styles.deckActionRow}>
-                  <Pressable
-                    disabled={isProcessing}
-                    onPress={() => processAll(urls)}
-                    style={({ pressed }) => [styles.deckActionButton, isProcessing && styles.disabledButton, pressed && styles.pressed]}
-                  >
-                    <Text style={styles.deckActionText}>ဒီ topic ကို ဘာသာပြန်မယ်</Text>
-                  </Pressable>
-                  <Pressable
-                    onPress={() => exportTopics([t.topic], `MM-Extract-${t.topic}.zip`)}
-                    style={({ pressed }) => [styles.deckActionButton, pressed && styles.pressed]}
-                  >
-                    <Text style={styles.deckActionText}>ဒီ topic ZIP ထုတ်မယ်</Text>
-                  </Pressable>
-                </View>
-                {open ? <View>{t.docs.map(renderDocRow)}</View> : null}
-              </View>
-            );
-          })}
-        </View>
-        {topics.length === 0 ? <Text style={styles.emptyReviewText}>Topic မတွေ့ပါ။</Text> : null}
-        </>
-        ) : (
-        <>
-          <View style={styles.deckSummaryCard}>
-            <Text style={styles.deckSummaryTitle}>PowerPoint Deck အတွက် ရွေးချယ်ခြင်း</Text>
-            <Text style={styles.deckSummaryText}>Full Archive ထဲက မလိုအပ်သော index၊ တိုတောင်းသော page နှင့် ထပ်နေသောအကြောင်းအရာများကို အလိုအလျောက် ခွဲထားပြီး သင့်ရွေးချယ်မှုကို သီးခြား export လုပ်နိုင်ပါသည်။</Text>
-            <View style={styles.reviewStatsRow}>
-              <Text style={styles.reviewStatsText}>အကြံပြု {deckAnalysis.recommended.length} ခု</Text>
-              <Text style={styles.reviewStatsText}>ရွေးထား {selectedDeckDocs.length} ခု</Text>
-              <Text style={styles.reviewStatsText}>ဖယ်ထား {deckAnalysis.excluded.length} ခု</Text>
-              <Text style={styles.reviewStatsText}>Duplicate {deckAnalysis.duplicates.length} ခု</Text>
+          <>
+            <View style={styles.reviewStatsRow}><Text style={styles.reviewStatsText}>{docs.length} pages</Text><Text style={styles.reviewStatsText}>ရွေးထား {selectedArchiveDocs.length}</Text><Text style={styles.reviewStatsText}>Duplicate {dupMap.size}</Text></View>
+            <TextInput value={reviewQuery} onChangeText={(value) => { setReviewQuery(value); setVisibleDocCount(50); }} placeholder="Title, URL သို့မဟုတ် status ဖြင့် ရှာပါ" placeholderTextColor="#9A9EAC" autoCapitalize="none" autoCorrect={false} style={styles.reviewSearchInput} />
+            <View style={styles.deckActionRow}>
+              <Pressable onPress={checkDuplicates} style={({ pressed }) => [styles.deckActionButton, dupOnly && { backgroundColor: palette.yellowSoft }, pressed && styles.pressed]}><Text style={styles.deckActionText}>{dupOnly ? "Page အားလုံးပြမယ်" : `Duplicate စစ်မယ် (${dupMap.size})`}</Text></Pressable>
+              <Pressable onPress={() => setArchiveSelectedUrls(visibleDocs.map((doc) => doc.url))} style={({ pressed }) => [styles.deckActionButton, pressed && styles.pressed]}><Text style={styles.deckActionText}>ပြထားသမျှ ရွေးမယ်</Text></Pressable>
+              <Pressable onPress={() => setArchiveSelectedUrls([])} style={({ pressed }) => [styles.deckClearButton, pressed && styles.pressed]}><Text style={styles.deckClearText}>ဖယ်မယ်</Text></Pressable>
             </View>
-          </View>
-          <View style={styles.deckActionRow}>
-            <Pressable
-              onPress={() => setDeckSelectedUrls(deckAnalysis.recommended.map((doc) => doc.url))}
-              style={({ pressed }) => [styles.deckActionButton, pressed && styles.pressed]}
-            >
-              <Text style={styles.deckActionText}>Recommended အားလုံးရွေးမယ်</Text>
-            </Pressable>
-            <Pressable
-              onPress={() => setDeckSelectedUrls([])}
-              style={({ pressed }) => [styles.deckClearButton, pressed && styles.pressed]}
-            >
-              <Text style={styles.deckClearText}>ဖယ်မယ်</Text>
-            </Pressable>
-          </View>
-          <TextInput
-            value={reviewQuery}
-            onChangeText={(value) => {
-              setReviewQuery(value);
-              setVisibleDocCount(50);
-            }}
-            placeholder="Deck page title သို့မဟုတ် URL ဖြင့် ရှာပါ"
-            placeholderTextColor="#9A9EAC"
-            autoCapitalize="none"
-            autoCorrect={false}
-            style={styles.reviewSearchInput}
-          />
-          <View style={styles.relatedList}>
-            {deckFilteredDocs.slice(0, visibleDocCount).map((doc) => {
-              const selected = deckSelectedUrls.includes(doc.url);
-              return (
-                <Pressable
-                  key={doc.url}
-                  onPress={() => setDeckSelectedUrls((current) => selected ? current.filter((url) => url !== doc.url) : [...current, doc.url])}
-                  style={({ pressed }) => [styles.deckRow, pressed && styles.pressed]}
-                >
-                  <Ionicons name={selected ? "checkbox" : "square-outline"} size={22} color={selected ? palette.blue : palette.mutedDark} />
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.relatedText} numberOfLines={2}>{doc.title}</Text>
-                    <Text style={styles.relatedUrl} numberOfLines={1}>{doc.url}</Text>
-                    <Text style={styles.relatedStatus}>{deckCategoryFor(doc.url)}</Text>
-                  </View>
-                </Pressable>
-              );
-            })}
-          </View>
-          {deckFilteredDocs.length > visibleDocCount ? (
-            <Pressable onPress={() => setVisibleDocCount((count) => count + 50)} style={({ pressed }) => [styles.showMoreButton, pressed && styles.pressed]}>
-              <Text style={styles.showMoreText}>နောက်ထပ် 50 recommended pages ပြမယ် ({visibleDocCount}/{deckFilteredDocs.length})</Text>
-            </Pressable>
-          ) : null}
-          <Text style={styles.excludedHeading}>Duplicate / Excluded pages ({deckAnalysis.excluded.length})</Text>
-          <Text style={styles.excludedMeta}>Index၊ short၊ error နှင့် duplicate page များကို Full Archive တွင် မဖျက်ဘဲ ဤနေရာတွင်သာ Deck အတွက် ခွဲပြထားပါသည်။</Text>
-          <View style={styles.excludedList}>
-            {deckAnalysis.excluded.slice(0, 20).map(({ doc, reason }) => (
-              <View key={doc.url} style={styles.excludedRow}>
-                <Ionicons name="remove-circle-outline" size={17} color={palette.mutedDark} />
-                <View style={{ flex: 1 }}>
-                  <Text style={styles.excludedTitle} numberOfLines={1}>{doc.title}</Text>
-                  <Text style={styles.excludedMeta} numberOfLines={1}>{reason} · {doc.url}</Text>
-                </View>
-              </View>
-            ))}
-          </View>
-          {deckAnalysis.excluded.length > 20 ? <Text style={styles.excludedMeta}>ပထမ 20 ခုကိုသာ ပြထားပါသည်။ ကျန်သော {deckAnalysis.excluded.length - 20} ခုသည် Full Archive တွင် ဆက်လက်ရှိပါသည်။</Text> : null}
-          <Pressable
-            disabled={isProcessing || selectedDeckDocs.length === 0}
-            onPress={() => processAll(deckSelectedUrls)}
-            style={({ pressed }) => [styles.deckTranslateButton, selectedDeckDocs.length === 0 && styles.disabledButton, pressed && styles.pressed]}
-          >
-            {isProcessing ? <ActivityIndicator size="small" color={palette.blue} /> : null}
-            <Text style={styles.deckTranslateText}>{isProcessing ? progressText || "ရွေးထားသော page များကို ဘာသာပြန်နေသည်" : "ရွေးထားသော pages ကိုသာ မြန်မာဘာသာပြန်မယ်"}</Text>
-          </Pressable>
-          <Pressable
-            disabled={selectedDeckDocs.length === 0}
-            onPress={exportDeckOutline}
-            style={({ pressed }) => [styles.deckExportButton, selectedDeckDocs.length === 0 && styles.disabledButton, pressed && styles.pressed]}
-          >
-            <Ionicons name="download-outline" size={18} color={palette.paper} />
-            <Text style={styles.deckExportText}>Selected pages ကို Deck Outline ZIP ထုတ်မယ်</Text>
-          </Pressable>
-          <Pressable
-            disabled={deckPptxMutation.isPending || selectedDeckDocs.length === 0}
-            onPress={exportDeckPptx}
-            style={({ pressed }) => [styles.deckExportButton, selectedDeckDocs.length === 0 && styles.disabledButton, pressed && styles.pressed]}
-          >
-            {deckPptxMutation.isPending ? <ActivityIndicator size="small" color={palette.paper} /> : <Ionicons name="easel-outline" size={18} color={palette.paper} />}
-            <Text style={styles.deckExportText}>Selected pages ကို PowerPoint (.pptx) ထုတ်မယ်</Text>
-          </Pressable>
-        </>
+            <View style={styles.relatedList}>{visibleDocs.slice(0, visibleDocCount).map(renderDocRow)}</View>
+            {visibleDocs.length > visibleDocCount ? <Pressable onPress={() => setVisibleDocCount((count) => count + 50)} style={({ pressed }) => [styles.showMoreButton, pressed && styles.pressed]}><Text style={styles.showMoreText}>နောက်ထပ် 50 pages ပြမယ်</Text></Pressable> : null}
+          </>
+        ) : (
+          <>
+            <View style={styles.deckSummaryCard}><Text style={styles.deckSummaryTitle}>Topic / Chapter အလိုက် ZIP Export</Text><Text style={styles.deckSummaryText}>အကြောင်းအရာအလိုက် ခွဲထားသော Topic/Chapter တစ်ခုချင်း သို့မဟုတ် အများကို ရွေးပါ။ Markdown နှင့် သက်ဆိုင်ရာ Diagram, Workflow Image, Media assets တွေကို folder အလိုက် ZIP တစ်ခုထဲ ပေါင်းထုတ်ပေးပါမယ်။</Text><View style={styles.reviewStatsRow}><Text style={styles.reviewStatsText}>Topic {topics.length} ခု</Text><Text style={styles.reviewStatsText}>ရွေးထား {selectedArchiveDocs.length} pages</Text></View></View>
+            <View style={styles.deckActionRow}><Pressable onPress={() => toggleUrls(topics.flatMap((t) => t.docs.filter((d) => !dupMap.has(d.url)).map((d) => d.url)))} style={({ pressed }) => [styles.deckActionButton, pressed && styles.pressed]}><Text style={styles.deckActionText}>Topic အားလုံး ရွေး / ဖယ်</Text></Pressable></View>
+            <Pressable disabled={selectedArchiveDocs.length === 0} onPress={() => exportTopics(topics.filter((t) => t.docs.some((d) => archiveSelectedUrls.includes(d.url))).map((t) => t.topic), "MM-Extract-topics.zip")} style={({ pressed }) => [styles.deckExportButton, selectedArchiveDocs.length === 0 && styles.disabledButton, pressed && styles.pressed]}><Ionicons name="download-outline" size={18} color={palette.paper} /><Text style={styles.deckExportText}>ရွေးထားသော Topic/Chapter များကို ZIP ထုတ်မယ်</Text></Pressable>
+            <View style={styles.relatedList}>{topics.map((t) => { const urls = t.docs.filter((d) => !dupMap.has(d.url)).map((d) => d.url); const allOn = urls.length > 0 && urls.every((u) => archiveSelectedUrls.includes(u)); const open = expandedTopics.includes(t.topic); return <View key={t.topic} style={{ borderBottomWidth: 1, borderBottomColor: "#EFF0F3", paddingVertical: 10 }}><Pressable onPress={() => toggleUrls(urls)} style={({ pressed }) => [{ flexDirection: "row", alignItems: "center", gap: 12, minHeight: 64, borderRadius: 14, paddingHorizontal: 14, backgroundColor: allOn ? palette.blueSoft : "#F7F7F9" }, pressed && styles.pressed]}><Ionicons name={allOn ? "checkbox" : "square-outline"} size={26} color={allOn ? palette.blue : palette.mutedDark} /><View style={{ flex: 1 }}><Text style={styles.relatedText}>{t.topic}</Text><Text style={styles.relatedStatus}>{t.docs.length} pages · dynamic assets {t.docs.reduce((n, d) => n + (d.assets?.length ?? 0), 0)}</Text></View><Pressable onPress={() => setExpandedTopics((cur) => open ? cur.filter((x) => x !== t.topic) : [...cur, t.topic])}><Ionicons name={open ? "chevron-up" : "chevron-down"} size={26} color={palette.mutedDark} /></Pressable></Pressable>{open ? <View>{t.docs.map(renderDocRow)}</View> : null}</View>; })}</View>
+          </>
         )}
       </View>
     );
@@ -1238,7 +742,7 @@ export default function HomeScreen() {
             </View>
             <View>
               <Text style={styles.brandName}>MYANMAR CHAPTERS</Text>
-              <Text style={styles.brandSubline}>DOCUMENTATION → DECK</Text>
+              <Text style={styles.brandSubline}>DOCUMENTATION → TOPICS / ZIP</Text>
             </View>
           </View>
           <View style={styles.readyPill}>
@@ -1254,7 +758,7 @@ export default function HomeScreen() {
             <Text style={styles.sectionKicker}>01 / SOURCE</Text>
             <Text style={styles.heroTitle}>Documentation link ကို{`\n`}ထည့်ပြီး စတင်ပါ</Text>
             <Text style={styles.heroDescription}>
-              Documentation URL ကို စစ်ဆေးပြီး အကြောင်းအရာကို မြန်မာလို ပြန်လည်တင်ပြပေးမယ်။ HTML response ကို JSON အဖြစ် parse မလုပ်တော့ပါ။
+              Documentation URL ကို စစ်ဆေးပြီး content အလိုက် Topic/Chapter တွေခွဲကာ Markdown နှင့် dynamic assets ပါ ZIP အဖြစ် export လုပ်ပေးမယ်။
             </Text>
           </View>
           <PaperBadge />
@@ -1353,31 +857,14 @@ export default function HomeScreen() {
               <Text style={styles.contentText}>{content.text}</Text>
             </View>
 
-            <View style={styles.tabBar}>
-              {([
-                ["related", "Related pages"],
-                ["translation", "Myanmar translation"],
-                ["slides", "PowerPoint-ready"],
-              ] as [ResultTab, string][]).map(([tab, label], index) => (
-                <Pressable
-                  key={tab}
-                  onPress={() => setActiveTab(tab)}
-                  style={({ pressed }) => [styles.resultTab, activeTab === tab && styles.resultTabActive, pressed && styles.pressed]}
-                >
-                  <Text style={[styles.resultTabIndex, activeTab === tab && styles.resultTabIndexActive]}>
-                    {String(index + 1).padStart(2, "0")}
-                  </Text>
-                  <Text style={[styles.resultTabLabel, activeTab === tab && styles.resultTabLabelActive]}>{label}</Text>
-                </Pressable>
-              ))}
-            </View>
+<View style={styles.tabBar}><View style={[styles.resultTab, styles.resultTabActive]}><Text style={[styles.resultTabIndex, styles.resultTabIndexActive]}>01</Text><Text style={[styles.resultTabLabel, styles.resultTabLabelActive]}>Related pages & Topics</Text></View></View>
 
             <View style={styles.resultCard}>{renderTabContent()}</View>
 
             <View style={styles.exportRow}>
               <View>
                 <Text style={styles.sectionKicker}>03 / EXPORT</Text>
-                <Text style={styles.exportTitle}>{exported ? "Ready to share" : "Deck အတွက် အဆင်သင့်"}</Text>
+                <Text style={styles.exportTitle}>{exported ? "Ready to share" : "Topic/Chapter ZIP အတွက် အဆင်သင့်"}</Text>
               </View>
               <Pressable onPress={handleExport} style={({ pressed }) => [styles.exportButton, pressed && styles.pressed, exported && styles.exportedButton]}>
                 <Ionicons name={exported ? "checkmark" : "download-outline"} size={19} color={exported ? palette.green : palette.ink} />

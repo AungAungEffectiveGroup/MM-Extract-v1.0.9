@@ -2,6 +2,7 @@
 // Keeps source structure, crawls same-origin HTML pages, and translates full content to Myanmar.
 
 export type PageLink = { url: string; title: string };
+export type PageAsset = { url: string; name: string; kind: "image" | "media" };
 
 export type PageDoc = {
   url: string;
@@ -9,6 +10,8 @@ export type PageDoc = {
   markdown: string;
   translated: string;
   status: "pending" | "working" | "done" | "error";
+  assets?: PageAsset[];
+  isDynamic?: boolean;
   error?: string;
 };
 
@@ -19,7 +22,7 @@ export type CrawlProgress = {
 };
 
 export type CrawlResult = {
-  pages: Array<{ url: string; title: string; markdown: string; links: PageLink[] }>;
+  pages: Array<{ url: string; title: string; markdown: string; links: PageLink[]; assets: PageAsset[] }>;
   failures: Array<{ url: string; error: string }>;
 };
 
@@ -193,6 +196,26 @@ const tableToMarkdown = (table: string): string => {
     .join("\n")}\n\n`;
 };
 
+export function extractAssets(html: string, baseUrl: string): PageAsset[] {
+  const out: PageAsset[] = [];
+  const seen = new Set<string>();
+  const re = /<(?:img|source|video)[^>]+(?:src|data-src|data-original|poster)\s*=\s*["']([^"']+)["'][^>]*>/gi;
+  for (const match of html.matchAll(re)) {
+    const raw = decodeEntities(match[1]).trim();
+    if (!raw || /^(data:|blob:|javascript:)/i.test(raw)) continue;
+    let assetUrl: URL;
+    try { assetUrl = new URL(raw, baseUrl); } catch { continue; }
+    if (assetUrl.protocol !== "http:" && assetUrl.protocol !== "https:") continue;
+    if (seen.has(assetUrl.href)) continue;
+    seen.add(assetUrl.href);
+    const pathName = assetUrl.pathname.split("/").pop() || `asset-${out.length + 1}`;
+    const safeName = decodeURIComponent(pathName).replace(/[^a-zA-Z0-9._-]+/g, "-").slice(0, 100) || `asset-${out.length + 1}`;
+    const kind = /\.(mp4|webm|mov|m4v)(?:$|\?)/i.test(assetUrl.pathname) ? "media" : "image";
+    out.push({ url: assetUrl.href, name: safeName, kind });
+  }
+  return out;
+}
+
 export function htmlToMarkdown(html: string, baseUrl = ""): { title: string; markdown: string } {
   const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
   const title = titleMatch ? stripTags(titleMatch[1]) : "";
@@ -291,12 +314,14 @@ export async function crawlSameOrigin(
           const parsed = htmlToMarkdown(html, currentUrl);
           if (parsed.markdown.length < 20) throw new Error("ဖတ်လို့ရတဲ့ စာသား မတွေ့ပါ");
           const links = extractLinks(html, currentUrl, pathPrefix).filter((link) => new URL(link.url).origin === origin);
+          const assets = extractAssets(html, currentUrl);
           return {
             page: {
               url: currentUrl,
               title: parsed.title || currentUrl,
               markdown: parsed.markdown,
               links,
+              assets,
             },
           };
         } catch (error) {
@@ -337,11 +362,9 @@ export async function crawlSameOrigin(
 }
 
 export function composeMarkdown(doc: PageDoc): string {
-  const parts: string[] = [`> Source: ${doc.url}`, "", `# ${doc.title}`, ""];
-  if (doc.translated) {
-    parts.push(doc.translated, "", "---", "", "## Original (English)", "", doc.markdown);
-  } else {
-    parts.push(doc.markdown);
+  const parts: string[] = [`> Source: ${doc.url}`, "", `# ${doc.title}`, "", doc.markdown];
+  if (doc.assets?.length) {
+    parts.push("", "## Dynamic assets", "", ...doc.assets.map((asset) => `- [${asset.name}](${asset.url}) — ${asset.kind}`));
   }
   return parts.join("\n");
 }
@@ -393,6 +416,22 @@ export function makeTopicResolver(urls: string[]): (url: string) => string {
     if (sharedRoot) parts = parts.slice(1);
     return parts.length ? prettyTopic(parts[0]) : "Main";
   };
+}
+
+export function intelligentTopicFor(doc: Pick<PageDoc, "url" | "title" | "markdown">): string {
+  const text = `${doc.title} ${doc.markdown.slice(0, 5000)}`.toLowerCase();
+  const rules: Array<[RegExp, string]> = [
+    [/getting started|quick start|introduction|overview|စတင်|မိတ်ဆက်/, "Getting Started"],
+    [/presentation|slide|deck|callout|presentations/, "Presentations & Slides"],
+    [/template|theme|design|layout|font|color/, "Templates & Design"],
+    [/collaborat|share|team|comment|invite/, "Collaboration"],
+    [/account|billing|workspace|setting|profile|login/, "Account & Settings"],
+    [/integration|api|webhook|developer|embed|automation/, "Integrations & API"],
+    [/analytics|metric|report|insight|data/, "Analytics & Reporting"],
+  ];
+  const matched = rules.find(([pattern]) => pattern.test(text));
+  if (matched) return matched[1];
+  return makeTopicResolver([doc.url])(doc.url);
 }
 
 export function topicFor(url: string): string {
