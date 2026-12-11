@@ -396,6 +396,7 @@ export default function HomeScreen() {
   const docsRef = useRef<PageDoc[]>([]);
   const cancelRef = useRef(false);
   const [archiveSelectedUrls, setArchiveSelectedUrls] = useState<string[]>([]);
+  const [isExporting, setIsExporting] = useState(false);
   const serverFetchMutation = trpc.crawl.fetchPage.useMutation();
   const serverFetchRef = useRef(serverFetchMutation.mutateAsync);
   serverFetchRef.current = serverFetchMutation.mutateAsync;
@@ -585,15 +586,29 @@ export default function HomeScreen() {
     }
   };
 
-  const buildZipEntries = async (list: PageDoc[], root = "") => {
+  const buildZipEntries = async (list: PageDoc[], root = "", assetCache = new Map<string, { base64: string } | null>()) => {
     const entries: { name: string; content?: string; data?: { base64: string } }[] = [];
     const failedAssets: string[] = [];
+    const assetRequests = list.flatMap((doc, index) => (doc.assets ?? []).map((asset) => ({
+      doc,
+      pageName: fileNameFor(doc.url, index + 1),
+      asset,
+    })));
+    const uniqueAssetUrls = Array.from(new Set(assetRequests.map(({ asset }) => asset.url)));
+    let completedAssets = 0;
+    for (let start = 0; start < uniqueAssetUrls.length; start += 6) {
+      await Promise.all(uniqueAssetUrls.slice(start, start + 6).map(async (assetUrl) => {
+        if (!assetCache.has(assetUrl)) assetCache.set(assetUrl, await downloadAsset(assetUrl));
+        completedAssets += 1;
+        setProgressText(`Asset ${completedAssets}/${uniqueAssetUrls.length}`);
+      }));
+    }
     for (const [index, doc] of list.entries()) {
       const pageName = fileNameFor(doc.url, index + 1);
       entries.push({ name: `${root}${pageName}`, content: composeMarkdown(doc) });
       for (const asset of doc.assets ?? []) {
         const safe = asset.name || `asset-${Date.now()}`;
-        const data = await downloadAsset(asset.url);
+        const data = assetCache.get(asset.url) ?? null;
         if (data) entries.push({ name: `${root}assets/${pageName.replace(/\.md$/, "")}/${safe}`, data });
         else failedAssets.push(`${doc.url} -> ${asset.url}`);
       }
@@ -602,27 +617,38 @@ export default function HomeScreen() {
   };
 
   const exportTopics = async (topicNames: string[], fileName: string) => {
+    if (isExporting) return;
     const picked = topics.filter((t) => topicNames.includes(t.topic));
     const selected = picked.flatMap((t) => t.docs.filter((d) => d.status !== "error" && !dupMap.has(d.url)));
     if (selected.length === 0) {
       setToast("Export လုပ်ရန် Topic/Chapter အနည်းဆုံးတစ်ခု ရွေးချယ်ပါ");
       return;
     }
-    const allEntries: { name: string; content?: string; data?: { base64: string } }[] = [];
-    const failedAssets: string[] = [];
-    for (const topic of picked) {
-      const result = await buildZipEntries(topic.docs.filter((d) => selected.includes(d)), `${topic.topic}/`);
-      allEntries.push(...result.entries);
-      failedAssets.push(...result.failedAssets);
-    }
-    const manifest = ["# MM Extract Topic/Chapter export", "", `- Topics: ${picked.length}`, `- Pages: ${selected.length}`, `- Dynamic assets: ${selected.reduce((n, d) => n + (d.assets?.length ?? 0), 0)}`, "", "## Selected topics", ...picked.map((t) => `- ${t.topic}: ${t.docs.length} pages`), ...(failedAssets.length ? ["", "## Assets not downloaded", ...failedAssets.map((x) => `- ${x}`)] : [])].join("\n");
+    setIsExporting(true);
+    setExported(false);
+    setProgressText("ZIP export စတင်နေပါပြီ...");
+    setToast(`Topic ${picked.length} ခု · page ${selected.length} ခု · asset ${selected.reduce((n, d) => n + (d.assets?.length ?? 0), 0)} ခုကို ပြင်ဆင်နေပါသည်`);
     try {
+      const allEntries: { name: string; content?: string; data?: { base64: string } }[] = [];
+      const failedAssets: string[] = [];
+      const assetCache = new Map<string, { base64: string } | null>();
+      const selectedSet = new Set(selected);
+      for (const topic of picked) {
+        const result = await buildZipEntries(topic.docs.filter((d) => selectedSet.has(d)), `${topic.topic}/`, assetCache);
+        allEntries.push(...result.entries);
+        failedAssets.push(...result.failedAssets);
+      }
+      setProgressText("ZIP archive တည်ဆောက်နေပါသည်...");
+      const manifest = ["# MM Extract Topic/Chapter export", "", `- Topics: ${picked.length}`, `- Pages: ${selected.length}`, `- Dynamic assets: ${selected.reduce((n, d) => n + (d.assets?.length ?? 0), 0)}`, "", "## Selected topics", ...picked.map((t) => `- ${t.topic}: ${t.docs.length} pages`), ...(failedAssets.length ? ["", "## Assets not downloaded", ...failedAssets.map((x) => `- ${x}`)] : [])].join("\n");
       const uri = await writeZip(fileName, [{ name: "000-manifest.md", content: manifest }, ...allEntries]);
       await shareFile(uri, fileName, "application/zip");
       setExported(true);
       setToast(`${picked.length} Topic/Chapter · ${selected.length} page · asset ${selected.reduce((n, d) => n + (d.assets?.length ?? 0), 0)} ခု ZIP ပြင်ဆင်ပြီးပါပြီ`);
     } catch (exportError) {
       setToast(`ZIP export မအောင်မြင်ပါ — ${exportError instanceof Error ? exportError.message : "ပြန်ကြိုးစားပါ"}`);
+    } finally {
+      setIsExporting(false);
+      setProgressText("");
     }
   };
 
@@ -719,7 +745,7 @@ export default function HomeScreen() {
           <>
             <View style={styles.deckSummaryCard}><Text style={styles.deckSummaryTitle}>Topic / Chapter အလိုက် ZIP Export</Text><Text style={styles.deckSummaryText}>အကြောင်းအရာအလိုက် ခွဲထားသော Topic/Chapter တစ်ခုချင်း သို့မဟုတ် အများကို ရွေးပါ။ Markdown နှင့် သက်ဆိုင်ရာ Diagram, Workflow Image, Media assets တွေကို folder အလိုက် ZIP တစ်ခုထဲ ပေါင်းထုတ်ပေးပါမယ်။</Text><View style={styles.reviewStatsRow}><Text style={styles.reviewStatsText}>Topic {topics.length} ခု</Text><Text style={styles.reviewStatsText}>ရွေးထား {selectedArchiveDocs.length} pages</Text></View></View>
             <View style={styles.deckActionRow}><Pressable onPress={() => toggleUrls(topics.flatMap((t) => t.docs.filter((d) => !dupMap.has(d.url)).map((d) => d.url)))} style={({ pressed }) => [styles.deckActionButton, pressed && styles.pressed]}><Text style={styles.deckActionText}>Topic အားလုံး ရွေး / ဖယ်</Text></Pressable></View>
-            <Pressable disabled={selectedArchiveDocs.length === 0} onPress={() => exportTopics(topics.filter((t) => t.docs.some((d) => archiveSelectedUrls.includes(d.url))).map((t) => t.topic), "MM-Extract-topics.zip")} style={({ pressed }) => [styles.deckExportButton, selectedArchiveDocs.length === 0 && styles.disabledButton, pressed && styles.pressed]}><Ionicons name="download-outline" size={18} color={palette.paper} /><Text style={styles.deckExportText}>ရွေးထားသော Topic/Chapter များကို ZIP ထုတ်မယ်</Text></Pressable>
+            <Pressable disabled={isExporting || selectedArchiveDocs.length === 0} onPress={() => exportTopics(topics.filter((t) => t.docs.some((d) => archiveSelectedUrls.includes(d.url))).map((t) => t.topic), "MM-Extract-topics.zip")} style={({ pressed }) => [styles.deckExportButton, (isExporting || selectedArchiveDocs.length === 0) && styles.disabledButton, pressed && styles.pressed]}>{isExporting ? <ActivityIndicator size="small" color={palette.paper} /> : <Ionicons name="download-outline" size={18} color={palette.paper} />}<Text style={styles.deckExportText}>{isExporting ? progressText || "ZIP ပြင်ဆင်နေပါသည်..." : "ရွေးထားသော Topic/Chapter များကို ZIP ထုတ်မယ်"}</Text></Pressable>
             <View style={styles.relatedList}>{topics.map((t) => { const urls = t.docs.filter((d) => !dupMap.has(d.url)).map((d) => d.url); const allOn = urls.length > 0 && urls.every((u) => archiveSelectedUrls.includes(u)); const open = expandedTopics.includes(t.topic); return <View key={t.topic} style={{ borderBottomWidth: 1, borderBottomColor: "#EFF0F3", paddingVertical: 10 }}><Pressable onPress={() => toggleUrls(urls)} style={({ pressed }) => [{ flexDirection: "row", alignItems: "center", gap: 12, minHeight: 64, borderRadius: 14, paddingHorizontal: 14, backgroundColor: allOn ? palette.blueSoft : "#F7F7F9" }, pressed && styles.pressed]}><Ionicons name={allOn ? "checkbox" : "square-outline"} size={26} color={allOn ? palette.blue : palette.mutedDark} /><View style={{ flex: 1 }}><Text style={styles.relatedText}>{t.topic}</Text><Text style={styles.relatedStatus}>{t.docs.length} pages · dynamic assets {t.docs.reduce((n, d) => n + (d.assets?.length ?? 0), 0)}</Text></View><Pressable onPress={() => setExpandedTopics((cur) => open ? cur.filter((x) => x !== t.topic) : [...cur, t.topic])}><Ionicons name={open ? "chevron-up" : "chevron-down"} size={26} color={palette.mutedDark} /></Pressable></Pressable>{open ? <View>{t.docs.map(renderDocRow)}</View> : null}</View>; })}</View>
           </>
         )}
