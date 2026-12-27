@@ -4,6 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+    tags: ["v*"]
 
 concurrency:
   group: android-apk-${{ github.ref }}
@@ -46,6 +47,9 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Validate TypeScript
+        run: pnpm check
+
       - name: Generate Android native project
         run: pnpm exec expo prebuild --platform android --non-interactive --no-install
         env:
@@ -54,6 +58,11 @@ jobs:
       - name: Build installable release APK
         working-directory: android
         run: ./gradlew assembleRelease --no-daemon --stacktrace
+
+      - name: Print APK metadata
+        run: |
+          ls -lh android/app/build/outputs/apk/release/app-release.apk
+          sha256sum android/app/build/outputs/apk/release/app-release.apk
 
       - name: Prepare APK artifact
         run: |
