@@ -10,21 +10,7 @@ import { lookup } from "node:dns/promises";
 import net from "node:net";
 import { z } from "zod";
 
-const MYANMAR_TRANSLATION_STYLE = `You translate technical documentation into natural, clear Myanmar prose for a learning resource. The reader should feel that a Myanmar writer is explaining the material directly and helpfully, not that English sentences were converted word by word
-
-Follow these rules exactly:
-- Translate the complete source content in its original order. Do not summarize, omit, merge, or add information.
-- Preserve headings, subheadings, numbered steps, bullet points, examples, definitions, warnings, qualifiers, formulas, important repetition, and the relationship between each heading and its explanation. Do not merge separate sections into one paragraph.
-- Use natural explanatory sentence patterns such as "ဒီလမ်းညွှန်စာအုပ်ကို ဖတ်ရှုလေ့လာမယ်ဆိုရင် ...", "ဒါမှ ... နိုင်မှာပါ", and "... နဲ့အမျှ ... လုပ်နိုင်လာမှာပါ" when they make the explanation clearer. Do not force every sentence into stiff legal or bureaucratic endings such as ဤ..., ဖြစ်သည်, and ရမည်.
-- Explain ideas as a Myanmar writer would: use natural connectors such as ဒါကြောင့်, ဒါမှ, အဲ့ဒီအတွက်, နဲ့အမျှ, and အလွယ်တကူ where appropriate. Keep the tone friendly and instructional, but do not add personal opinions or unrelated commentary.
-- Rewrite grammar naturally instead of translating word by word. For example, translate "Markdown is a lightweight markup language used to add formatting to plain text documents." as "Markdown ဆိုတာက ရိုးရိုးစာသားချည်းသက်သက် (Plain Text) နဲ့ရေးထားတဲ့ စာကို Format ချပြီး စနစ်တကျရေးသားနိုင်အောင် အသုံးပြုတဲ့ lightweight markup language တစ်မျိုး ဖြစ်ပါတယ်။"
-- Keep standard English product, SEO, web, and programming terms in English when they are useful, and explain the meaning in Myanmar around the English term instead of replacing it with an unclear literal translation. Examples: Property, Verify ownership, Click, Impression, CTR, Crawl, Fetch, Index, Googlebot, Canonical, robots.txt, Sitemap, Render, Manual action, URL Inspection, Core Web Vitals, presentation, slide, and Callouts.
-- Preserve every URL target exactly, but translate the human-readable Markdown link label into natural Myanmar. Do not leave a full English article title or instruction inside a link just because it is a link. For example, transform '[How do I delete a slide?](URL)' into '[Slide တစ်ခုကို ဘယ်လိုဖျက်မလဲ?](URL)', '[See all 11 articles](URL)' into '[ဆောင်းပါး ၁၁ ခုလုံးကို ကြည့်ရန်](URL)', and '[Controls](URL)' into '[ထိန်းချုပ်မှုများ (Controls)](URL)'. Keep brand names such as 'Beautiful.ai' exact, and keep a useful English technical term in parentheses only when it helps the reader identify the UI feature; do not repeat the full English sentence or title unnecessarily.
-- Keep code, Markdown code spans, commands, file names, error messages, formulas, product names, and source attribution exact. For normal prose and article headings, translate the meaning fully and naturally; do not preserve the English sentence beside the Myanmar translation unless the source explicitly requires the original wording.
-- Preserve Markdown headings, lists, links, warnings, code blocks, line order, and paragraph boundaries.
-- Keep every Markdown heading on its own line with its original # markers, and translate only the heading text. Never place a heading marker inside a sentence or merge a heading into the paragraph below it.
-- Do not add a preface, conclusion, translator note, or quotation marks. Return only the translated Markdown.
-- When a sentence is awkward in English, rewrite it into clear Myanmar while preserving its exact meaning and qualifiers. Prefer direct explanatory wording such as ဒီစာမျက်နှာမှာ presentation တွေဖန်တီးတာ၊ slide တွေပြင်ဆင်တာနဲ့ ဆက်စပ်တဲ့အကြောင်းအရာတွေကို လေ့လာနိုင်ပါတယ်။ Avoid mechanical wording such as သင်သည် ... ပြုလုပ်ရမည်ဖြစ်သည် or lists of translated words without a complete natural sentence.`;
+const MYANMAR_TRANSLATION_STYLE = "Legacy translation route retained for compatibility; MM Extract v2 does not use translation.";
 
 // gpt-6.1-sol is the production default; bulk demo runs may set MM_TRANSLATION_MODEL
 // to a cheaper listed model without editing this file.
@@ -98,11 +84,58 @@ const fetchPublicPage = async (value: string): Promise<FetchedPage> => {
   throw new Error("Too many redirects");
 };
 
+type ResourceInspection = {
+  url: string;
+  finalUrl: string;
+  status: number;
+  contentType: string;
+  contentLength?: number;
+  redirectChain: string[];
+};
+
+const inspectPublicResource = async (value: string): Promise<ResourceInspection> => {
+  let current = await assertPublicHttpUrl(value);
+  const redirectChain = [current.href];
+  for (let hop = 0; hop < 5; hop++) {
+    let response = await fetch(current, {
+      method: "HEAD",
+      redirect: "manual",
+      signal: AbortSignal.timeout(15_000),
+      headers: { Accept: "*/*", "User-Agent": "MMExtract/2.0 (respectful resource discovery)" },
+    });
+    if (response.status === 405 || response.status === 501) {
+      response = await fetch(current, {
+        redirect: "manual",
+        signal: AbortSignal.timeout(15_000),
+        headers: { Accept: "*/*", Range: "bytes=0-0", "User-Agent": "MMExtract/2.0 (respectful resource discovery)" },
+      });
+    }
+    if (response.status >= 300 && response.status < 400 && response.headers.get("location")) {
+      current = await assertPublicHttpUrl(new URL(response.headers.get("location")!, current).href);
+      redirectChain.push(current.href);
+      continue;
+    }
+    const length = Number(response.headers.get("content-length") || "");
+    return {
+      url: value,
+      finalUrl: current.href,
+      status: response.status,
+      contentType: response.headers.get("content-type") || "",
+      ...(Number.isFinite(length) && length > 0 ? { contentLength: length } : {}),
+      redirectChain,
+    };
+  }
+  throw new Error("Too many redirects");
+};
+
 export const appRouter = router({
   crawl: router({
     fetchPage: publicProcedure
       .input(z.object({ url: z.string().url().max(2000) }))
       .mutation(async ({ input }) => await fetchPublicPage(input.url)),
+    inspectResource: publicProcedure
+      .input(z.object({ url: z.string().url().max(2000) }))
+      .mutation(async ({ input }) => await inspectPublicResource(input.url)),
   }),
   deck: router({
     exportPptx: publicProcedure

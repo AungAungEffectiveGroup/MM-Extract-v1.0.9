@@ -24,7 +24,8 @@ import {
   type PageDoc,
   type PageLink,
 } from "@/lib/mm-pipeline";
-import { shareFile, writeZip } from "@/lib/mm-files";
+import { buildV2Report, buildV2Reports, crawlForSupportedFiles, SUPPORTED_EXTENSIONS, type SupportedFileCandidate, type V2CrawlResult } from "@/lib/mm-v2-pipeline";
+import { requestExportFolder, shareFile, writeExportFolder, writeZip } from "@/lib/mm-files";
 import * as LegacyFileSystem from "expo-file-system/legacy";
 import { trpc } from "@/lib/trpc";
 
@@ -397,6 +398,13 @@ export default function HomeScreen() {
   const cancelRef = useRef(false);
   const [archiveSelectedUrls, setArchiveSelectedUrls] = useState<string[]>([]);
   const [isExporting, setIsExporting] = useState(false);
+  const [v2Result, setV2Result] = useState<V2CrawlResult | null>(null);
+  const [v2Files, setV2Files] = useState<SupportedFileCandidate[]>([]);
+  const [v2SelectedUrls, setV2SelectedUrls] = useState<string[]>([]);
+  const [v2FolderUri, setV2FolderUri] = useState<string | null>(null);
+  const [v2Progress, setV2Progress] = useState("");
+  const [v2Busy, setV2Busy] = useState(false);
+  const inspectResourceMutation = trpc.crawl.inspectResource.useMutation();
   const serverFetchMutation = trpc.crawl.fetchPage.useMutation();
   const serverFetchRef = useRef(serverFetchMutation.mutateAsync);
   serverFetchRef.current = serverFetchMutation.mutateAsync;
@@ -574,6 +582,113 @@ export default function HomeScreen() {
     setArchiveSelectedUrls(docs.filter((d) => d.status !== "error" && !dupMap.has(d.url)).map((d) => d.url));
   };
 
+  const ensureV2Folder = async () => {
+    if (v2FolderUri) return v2FolderUri;
+    const folder = await requestExportFolder();
+    setV2FolderUri(folder);
+    return folder;
+  };
+
+  const saveV2Reports = async (result: V2CrawlResult, selected: SupportedFileCandidate[] = [], exported: SupportedFileCandidate[] = [], failures: string[] = []) => {
+    const folder = await ensureV2Folder();
+    const reports = buildV2Reports(result);
+    const finalReport = buildV2Report(result, selected, exported, failures);
+    await writeExportFolder([
+      { name: "Crawl-History.md", content: reports.crawlHistory, mimeType: "text/markdown" },
+      { name: "Found-urls.md", content: reports.foundUrls, mimeType: "text/markdown" },
+      { name: "Sitemap.md", content: reports.sitemap, mimeType: "text/markdown" },
+      { name: "Report.md", content: finalReport, mimeType: "text/markdown" },
+    ], folder);
+  };
+
+  const runV2Discovery = async () => {
+    if (!isValidUrl || v2Busy) return;
+    setV2Busy(true);
+    setV2Progress("robots.txt နှင့် crawl policy စစ်နေပါသည်...");
+    setError(null);
+    setV2Result(null);
+    setV2Files([]);
+    setV2SelectedUrls([]);
+    try {
+      const result = await crawlForSupportedFiles(url.trim(), setV2Progress, {
+        maxPages: 500,
+        requestDelayMs: 900,
+        maxRequestsPerHost: 650,
+        respectRobots: true,
+      });
+      const inspected: SupportedFileCandidate[] = [];
+      const ambiguous = result.files.filter((file) => file.source === "scripted-output" || !file.url.match(/\.(pdf|zip|rar|epub|pptx|docx|xlsx)(?:$|[?#])/i));
+      const direct = result.files.filter((file) => !ambiguous.includes(file));
+      inspected.push(...direct);
+      for (let index = 0; index < ambiguous.length; index += 2) {
+        const pair = ambiguous.slice(index, index + 2);
+        const resolved = await Promise.all(pair.map(async (file) => {
+          try {
+            const meta = await inspectResourceMutation.mutateAsync({ url: file.url });
+            const type = meta.contentType.toLowerCase();
+            const ext = type.includes("pdf") ? "pdf" : type.includes("zip") ? "zip" : type.includes("rar") ? "rar" : type.includes("epub") ? "epub" : type.includes("presentation") || type.includes("powerpoint") ? "pptx" : type.includes("word") ? "docx" : type.includes("spreadsheet") || type.includes("excel") ? "xlsx" : file.extension;
+            return { ...file, extension: ext as SupportedFileCandidate["extension"], finalUrl: meta.finalUrl, statusCode: meta.status, contentType: meta.contentType, redirectChain: meta.redirectChain, source: meta.redirectChain.length > 1 ? "redirect" : file.source };
+          } catch {
+            return file;
+          }
+        }));
+        inspected.push(...resolved);
+        setV2Progress(`Resource ${Math.min(index + 2, ambiguous.length)}/${ambiguous.length} စစ်ပြီးပါပြီ`);
+      }
+      const unique = Array.from(new Map(inspected.map((file) => [`${file.finalUrl || file.url}|${file.extension}`, file])).values());
+      setV2Result(result);
+      setV2Files(unique);
+      setContent({ title: "MM Extract v2 Discovery", text: `${result.crawledPages.length} pages ကို စစ်ပြီး supported files ${unique.length} ခု တွေ့ပါပြီ။`, headings: ["Crawl reports", "Supported files", "Export"], statusLabel: "v2 discovery complete", sourceType: "TEXT" });
+      try {
+        await saveV2Reports(result);
+        setToast(`Crawl-History.md · Found-urls.md · Sitemap.md · Report.md ကို MM Extract Export folder ထဲသိမ်းပြီးပါပြီ`);
+      } catch (reportError) {
+        setToast(`Discovery ပြီးပါပြီ၊ report သိမ်းရန် folder permission လိုပါသည် — ${reportError instanceof Error ? reportError.message : "ပြန်ကြိုးစားပါ"}`);
+      }
+    } catch (discoveryError) {
+      setError(friendlyError(discoveryError));
+    } finally {
+      setV2Busy(false);
+      setV2Progress("");
+    }
+  };
+
+  const toggleV2File = (url: string) => setV2SelectedUrls((current) => current.includes(url) ? current.filter((item) => item !== url) : [...current, url]);
+
+  const exportV2Files = async () => {
+    if (!v2Result || v2SelectedUrls.length === 0 || v2Busy) return;
+    setV2Busy(true);
+    const selected = v2Files.filter((file) => v2SelectedUrls.includes(file.url));
+    const exported: SupportedFileCandidate[] = [];
+    const failures: string[] = [];
+    try {
+      const folder = await ensureV2Folder();
+      for (let index = 0; index < selected.length; index += 1) {
+        const file = selected[index];
+        setV2Progress(`File ${index + 1}/${selected.length} download လုပ်နေပါသည်`);
+        try {
+          const target = `${LegacyFileSystem.cacheDirectory}mmextract-v2-${Date.now()}-${index}`;
+          const downloaded = await LegacyFileSystem.downloadAsync(file.finalUrl || file.url, target);
+          const base64 = await LegacyFileSystem.readAsStringAsync(downloaded.uri, { encoding: LegacyFileSystem.EncodingType.Base64 });
+          const filename = `${String(index + 1).padStart(3, "0")}-${(file.title || file.extension).replace(/[^a-zA-Z0-9._-]+/g, "-").slice(0, 70)}.${file.extension}`;
+          await writeExportFolder([{ name: filename, data: { base64 }, mimeType: file.contentType || "application/octet-stream" }], folder);
+          await LegacyFileSystem.deleteAsync(downloaded.uri, { idempotent: true });
+          exported.push(file);
+        } catch (error) {
+          failures.push(`${file.url} — ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      await saveV2Reports(v2Result, selected, exported, failures);
+      setExported(exported.length > 0);
+      setToast(`ရွေးထားသော ${selected.length} ခုအနက် ${exported.length} ခုကို MM Extract Export folder ထဲသိမ်းပြီး Report.md update လုပ်ပြီးပါပြီ`);
+    } catch (exportError) {
+      setToast(`v2 export မအောင်မြင်ပါ — ${exportError instanceof Error ? exportError.message : "ပြန်ကြိုးစားပါ"}`);
+    } finally {
+      setV2Busy(false);
+      setV2Progress("");
+    }
+  };
+
   const downloadAsset = async (assetUrl: string): Promise<{ base64: string } | null> => {
     try {
       const target = `${LegacyFileSystem.cacheDirectory}mmextract-${Date.now()}-${Math.random().toString(16).slice(2)}.bin`;
@@ -718,6 +833,42 @@ export default function HomeScreen() {
 
   const renderTabContent = () => {
     if (!content) return null;
+    if (v2Result) {
+      const allSelected = v2Files.length > 0 && v2Files.every((file) => v2SelectedUrls.includes(file.url));
+      return (
+        <View style={styles.tabBody}>
+          <Text style={styles.tabBodyTitle}>MM-Extract v2 · Supported files</Text>
+          <Text style={styles.tabBodyMeta}>{v2Result.crawledPages.length} pages · {v2Files.length} downloadable resources · same-domain only</Text>
+          <View style={styles.deckSummaryCard}>
+            <Text style={styles.deckSummaryTitle}>Crawl reports</Text>
+            <Text style={styles.deckSummaryText}>Crawl-History.md, Found-urls.md, Sitemap.md နှင့် Report.md ကို MM Extract Export folder ထဲမှာ ထည့်ပေးပါမယ်။ Robots policy, request delay, redirect chain နှင့် failure status တွေကို မှတ်တမ်းတင်ထားပါမယ်။</Text>
+            <View style={styles.reviewStatsRow}><Text style={styles.reviewStatsText}>PDF/ZIP/RAR/EPUB</Text><Text style={styles.reviewStatsText}>PPTX/DOCX/XLSX</Text></View>
+          </View>
+          <View style={styles.deckActionRow}>
+            <Pressable onPress={() => setV2SelectedUrls(allSelected ? [] : v2Files.map((file) => file.url))} style={({ pressed }) => [styles.deckActionButton, pressed && styles.pressed]}><Text style={styles.deckActionText}>{allSelected ? "အားလုံးဖယ်မယ်" : "အားလုံးရွေးမယ်"}</Text></Pressable>
+            <Pressable onPress={() => saveV2Reports(v2Result)} style={({ pressed }) => [styles.deckActionButton, pressed && styles.pressed]}><Text style={styles.deckActionText}>Reports သိမ်းမယ်</Text></Pressable>
+          </View>
+          <View style={styles.relatedList}>
+            {v2Files.map((file, index) => {
+              const selected = v2SelectedUrls.includes(file.url);
+              return <Pressable key={`${file.url}-${index}`} onPress={() => toggleV2File(file.url)} style={({ pressed }) => [styles.relatedRow, selected && { backgroundColor: palette.blueSoft }, pressed && styles.pressed]}>
+                <Ionicons name={selected ? "checkbox" : "square-outline"} size={26} color={selected ? palette.blue : palette.mutedDark} />
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.relatedIndex}>{String(index + 1).padStart(3, "0")} · .{file.extension.toUpperCase()}</Text>
+                  <Text style={styles.relatedText} numberOfLines={2}>{file.title || file.url}</Text>
+                  <Text style={styles.relatedUrl} numberOfLines={1}>{file.finalUrl || file.url}</Text>
+                  <Text style={styles.relatedStatus}>{file.contentType || "content type unknown"} · {file.statusCode ? `HTTP ${file.statusCode}` : "not inspected"}{(file.redirectChain?.length ?? 0) > 1 ? " · redirected" : ""}</Text>
+                </View>
+              </Pressable>;
+            })}
+          </View>
+          <Pressable disabled={v2Busy || v2SelectedUrls.length === 0} onPress={exportV2Files} style={({ pressed }) => [styles.deckExportButton, (v2Busy || v2SelectedUrls.length === 0) && styles.disabledButton, pressed && styles.pressed]}>
+            {v2Busy ? <ActivityIndicator size="small" color={palette.paper} /> : <Ionicons name="download-outline" size={18} color={palette.paper} />}
+            <Text style={styles.deckExportText}>{v2Busy ? v2Progress || "Export ပြင်ဆင်နေပါသည်..." : `ရွေးထားသော ${v2SelectedUrls.length} files ကို Export ထုတ်မယ်`}</Text>
+          </Pressable>
+        </View>
+      );
+    }
     return (
       <View style={styles.tabBody}>
         <Text style={styles.tabBodyTitle}>Topics / Chapters</Text>
@@ -823,13 +974,13 @@ export default function HomeScreen() {
               </View>
             </View>
             <Pressable
-              disabled={isExtracting}
-              onPress={() => runExtraction()}
-              style={({ pressed }) => [styles.extractButton, pressed && styles.pressed, isExtracting && styles.disabledButton]}
+              disabled={isExtracting || v2Busy}
+              onPress={() => runV2Discovery()}
+              style={({ pressed }) => [styles.extractButton, pressed && styles.pressed, (isExtracting || v2Busy) && styles.disabledButton]}
             >
-              {isExtracting ? <ActivityIndicator size="small" color={palette.paper} /> : null}
-              <Text style={styles.extractButtonText}>{isExtracting ? progressText || "စစ်နေသည်" : "Extract စမယ်"}</Text>
-              {!isExtracting ? <Ionicons name="arrow-up-right-box" size={20} color={palette.paper} /> : null}
+              {v2Busy ? <ActivityIndicator size="small" color={palette.paper} /> : null}
+              <Text style={styles.extractButtonText}>{v2Busy ? v2Progress || "Crawl စစ်နေသည်" : "v2 Crawl စမယ်"}</Text>
+              {!v2Busy ? <Ionicons name="arrow-up-right-box" size={20} color={palette.paper} /> : null}
             </Pressable>
           </View>
         </View>
