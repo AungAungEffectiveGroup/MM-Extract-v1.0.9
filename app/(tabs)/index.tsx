@@ -351,9 +351,9 @@ function PaperBadge() {
   return (
     <View style={styles.badgeWrap}>
       <View style={styles.paperBadge}>
-        <Text style={styles.badgeKicker}>READ</Text>
-        <Text style={styles.badgeMark}>MM</Text>
-        <Text style={styles.badgeMyanmar}>မြန်မာ</Text>
+        <Text style={styles.badgeKicker}>GET</Text>
+        <Text style={styles.badgeMark}>SUPPORTED</Text>
+        <Text style={styles.badgeMyanmar}>FILES</Text>
       </View>
     </View>
   );
@@ -404,6 +404,8 @@ export default function HomeScreen() {
   const [v2FolderUri, setV2FolderUri] = useState<string | null>(null);
   const [v2Progress, setV2Progress] = useState("");
   const [v2Busy, setV2Busy] = useState(false);
+  const [v2Crawling, setV2Crawling] = useState(false);
+  const v2CancelRef = useRef(false);
   const inspectResourceMutation = trpc.crawl.inspectResource.useMutation();
   const serverFetchMutation = trpc.crawl.fetchPage.useMutation();
   const serverFetchRef = useRef(serverFetchMutation.mutateAsync);
@@ -603,7 +605,9 @@ export default function HomeScreen() {
 
   const runV2Discovery = async () => {
     if (!isValidUrl || v2Busy) return;
+    v2CancelRef.current = false;
     setV2Busy(true);
+    setV2Crawling(true);
     setV2Progress("robots.txt နှင့် crawl policy စစ်နေပါသည်...");
     setError(null);
     setV2Result(null);
@@ -615,42 +619,52 @@ export default function HomeScreen() {
         requestDelayMs: 900,
         maxRequestsPerHost: 650,
         respectRobots: true,
-      });
+      }, () => v2CancelRef.current);
       const inspected: SupportedFileCandidate[] = [];
       const ambiguous = result.files.filter((file) => file.source === "scripted-output" || !file.url.match(/\.(pdf|zip|rar|epub|pptx|docx|xlsx)(?:$|[?#])/i));
       const direct = result.files.filter((file) => !ambiguous.includes(file));
       inspected.push(...direct);
       for (let index = 0; index < ambiguous.length; index += 2) {
+        if (v2CancelRef.current) break;
         const pair = ambiguous.slice(index, index + 2);
-        const resolved = await Promise.all(pair.map(async (file) => {
+        const resolved = await Promise.all(pair.map(async (file): Promise<SupportedFileCandidate | null> => {
           try {
             const meta = await inspectResourceMutation.mutateAsync({ url: file.url });
             const type = meta.contentType.toLowerCase();
-            const ext = type.includes("pdf") ? "pdf" : type.includes("zip") ? "zip" : type.includes("rar") ? "rar" : type.includes("epub") ? "epub" : type.includes("presentation") || type.includes("powerpoint") ? "pptx" : type.includes("word") ? "docx" : type.includes("spreadsheet") || type.includes("excel") ? "xlsx" : file.extension;
+            const ext = type.includes("pdf") ? "pdf" : type.includes("zip") ? "zip" : type.includes("rar") ? "rar" : type.includes("epub") ? "epub" : type.includes("presentation") || type.includes("powerpoint") ? "pptx" : type.includes("word") ? "docx" : type.includes("spreadsheet") || type.includes("excel") ? "xlsx" : undefined;
+            if (!ext || /^(image\/|text\/html|application\/xhtml)/i.test(type)) return null;
             return { ...file, extension: ext as SupportedFileCandidate["extension"], finalUrl: meta.finalUrl, statusCode: meta.status, contentType: meta.contentType, redirectChain: meta.redirectChain, source: meta.redirectChain.length > 1 ? "redirect" : file.source };
           } catch {
-            return file;
+            return null;
           }
         }));
-        inspected.push(...resolved);
+        inspected.push(...resolved.filter((file): file is SupportedFileCandidate => Boolean(file)));
         setV2Progress(`Resource ${Math.min(index + 2, ambiguous.length)}/${ambiguous.length} စစ်ပြီးပါပြီ`);
       }
       const unique = Array.from(new Map(inspected.map((file) => [`${file.finalUrl || file.url}|${file.extension}`, file])).values());
-      setV2Result(result);
+      const filteredResult: V2CrawlResult = { ...result, files: unique };
+      setV2Result(filteredResult);
       setV2Files(unique);
       setContent({ title: "MM Extract v2 Discovery", text: `${result.crawledPages.length} pages ကို စစ်ပြီး supported files ${unique.length} ခု တွေ့ပါပြီ။`, headings: ["Crawl reports", "Supported files", "Export"], statusLabel: "v2 discovery complete", sourceType: "TEXT" });
       try {
-        await saveV2Reports(result);
-        setToast(`Crawl-History.md · Found-urls.md · Sitemap.md · Report.md ကို MM Extract Export folder ထဲသိမ်းပြီးပါပြီ`);
+        await saveV2Reports(filteredResult);
+        setToast(v2CancelRef.current ? "Crawl ကို ရပ်လိုက်ပါပြီ — ရှာတွေ့ထားသော supported files များကိုသာ ပြထားပါသည်" : "Crawl-History.md · Found-urls.md · Sitemap.md · Report.md ကို MM Extract Export folder ထဲသိမ်းပြီးပါပြီ");
       } catch (reportError) {
         setToast(`Discovery ပြီးပါပြီ၊ report သိမ်းရန် folder permission လိုပါသည် — ${reportError instanceof Error ? reportError.message : "ပြန်ကြိုးစားပါ"}`);
       }
     } catch (discoveryError) {
       setError(friendlyError(discoveryError));
     } finally {
+      setV2Crawling(false);
       setV2Busy(false);
       setV2Progress("");
     }
+  };
+
+  const stopV2Discovery = () => {
+    if (!v2Crawling) return;
+    v2CancelRef.current = true;
+    setV2Progress("ရပ်နေပါသည်...");
   };
 
   const toggleV2File = (url: string) => setV2SelectedUrls((current) => current.includes(url) ? current.filter((item) => item !== url) : [...current, url]);
@@ -919,7 +933,7 @@ export default function HomeScreen() {
             </View>
             <View>
               <Text style={styles.brandName}>MYANMAR CHAPTERS</Text>
-              <Text style={styles.brandSubline}>DOCUMENTATION → TOPICS / ZIP</Text>
+              <Text style={styles.brandSubline}>SUPPORTED FILE DISCOVERY</Text>
             </View>
           </View>
           <View style={styles.readyPill}>
@@ -933,9 +947,9 @@ export default function HomeScreen() {
         <View style={styles.heroSection}>
           <View style={styles.heroCopy}>
             <Text style={styles.sectionKicker}>01 / SOURCE</Text>
-            <Text style={styles.heroTitle}>Documentation link ကို{`\n`}ထည့်ပြီး စတင်ပါ</Text>
+            <Text style={styles.heroTitle}>Website URL ကို{`\n`}ထည့်ပြီး စတင်ပါ</Text>
             <Text style={styles.heroDescription}>
-              Documentation URL ကို စစ်ဆေးပြီး content အလိုက် Topic/Chapter တွေခွဲကာ Markdown နှင့် dynamic assets ပါ ZIP အဖြစ် export လုပ်ပေးမယ်။
+              ပေးထားတဲ့ URL ရဲ့ same-domain pages တွေကို စစ်ဆေးပြီး သတ်မှတ်ထားတဲ့ supported file extensions တွေကိုပဲ ရှာဖွေ၊ ရွေးချယ်ပြီး export လုပ်ပေးမယ်။
             </Text>
           </View>
           <PaperBadge />
@@ -970,16 +984,16 @@ export default function HomeScreen() {
                 <Text style={styles.sourceDomain} numberOfLines={1}>
                   {url.replace(/^https?:\/\//, "").replace(/\/$/, "") || "documentation URL"}
                 </Text>
-                <Text style={styles.sourceHint}>public page ဖြစ်ကြောင်း စစ်ပြီး extract မယ်</Text>
+                <Text style={styles.sourceHint}>same-domain supported files တွေကိုပဲ စစ်မယ်</Text>
               </View>
             </View>
             <Pressable
-              disabled={isExtracting || v2Busy}
-              onPress={() => runV2Discovery()}
-              style={({ pressed }) => [styles.extractButton, pressed && styles.pressed, (isExtracting || v2Busy) && styles.disabledButton]}
+              disabled={isExtracting || (v2Busy && !v2Crawling)}
+              onPress={() => v2Crawling ? stopV2Discovery() : runV2Discovery()}
+              style={({ pressed }) => [styles.extractButton, pressed && styles.pressed, (isExtracting || (v2Busy && !v2Crawling)) && styles.disabledButton]}
             >
-              {v2Busy ? <ActivityIndicator size="small" color={palette.paper} /> : null}
-              <Text style={styles.extractButtonText}>{v2Busy ? v2Progress || "Crawl စစ်နေသည်" : "v2 Crawl စမယ်"}</Text>
+              {v2Crawling ? <ActivityIndicator size="small" color={palette.paper} /> : null}
+              <Text style={styles.extractButtonText}>{v2Crawling ? "Stop Crawl" : v2Busy ? "Export in progress" : "Get Supported Files"}</Text>
               {!v2Busy ? <Ionicons name="arrow-up-right-box" size={20} color={palette.paper} /> : null}
             </Pressable>
           </View>

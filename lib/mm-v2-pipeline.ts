@@ -143,6 +143,7 @@ export async function crawlForSupportedFiles(
   startUrl: string,
   onProgress?: (message: string) => void,
   policyInput: V2CrawlPolicy = {},
+  shouldStop?: () => boolean,
 ): Promise<V2CrawlResult> {
   const policy = { ...DEFAULT_POLICY, ...policyInput };
   const start = normalize(startUrl);
@@ -175,7 +176,7 @@ export async function crawlForSupportedFiles(
     if (!fileMap.has(key)) fileMap.set(key, candidate);
   };
 
-  while (queue.length > 0 && visited.size < policy.maxPages && requestCount < policy.maxRequestsPerHost) {
+  while (!shouldStop?.() && queue.length > 0 && visited.size < policy.maxPages && requestCount < policy.maxRequestsPerHost) {
     const current = queue.shift()!;
     queued.delete(current);
     if (visited.has(current)) continue;
@@ -230,10 +231,12 @@ export async function crawlForSupportedFiles(
     } catch (error) {
       failures.push({ url: current, status: "failed", discoveredFrom: undefined, note: error instanceof Error ? error.message : String(error) });
     }
-    if (queue.length > 0) await new Promise((resolve) => setTimeout(resolve, policy.requestDelayMs));
+    if (!shouldStop?.() && queue.length > 0) await new Promise((resolve) => setTimeout(resolve, policy.requestDelayMs));
   }
 
-  if (queue.length > 0) {
+  if (shouldStop?.()) {
+    for (const pending of queue) failures.push({ url: pending, status: "blocked", note: "Crawl stopped by user" });
+  } else if (queue.length > 0) {
     for (const pending of queue) failures.push({ url: pending, status: "blocked", note: "Crawl safety limit reached" });
   }
   return {
