@@ -6,6 +6,7 @@ import { invokeLLM } from "./_core/llm";
 import { systemRouter } from "./_core/systemRouter";
 import { publicProcedure, router } from "./_core/trpc";
 import { createDeckPptx } from "./pptx";
+import { extensionFrom, type SupportedExtension } from "../lib/mm-v2-pipeline";
 import { lookup } from "node:dns/promises";
 import net from "node:net";
 import { z } from "zod";
@@ -90,8 +91,43 @@ type ResourceInspection = {
   status: number;
   contentType: string;
   contentLength?: number;
+  /** Original filename from Content-Disposition, when the server sends one. */
+  fileName?: string;
+  /**
+   * Supported extension resolved from filename, then final URL, then
+   * content-type. This is what identifies CAD/BIM downloads served as
+   * application/octet-stream (e.g. Draftsperson .dwg/.rfa, verified
+   * 2027-01-02); absent when nothing supported could be resolved.
+   */
+  extensionHint?: SupportedExtension;
   redirectChain: string[];
 };
+
+/**
+ * Parse a filename out of a Content-Disposition header.
+ * Handles RFC 5987 filename*=UTF-8''... (preferred) and plain
+ * filename="..." / filename=... forms. Returns a bare filename only:
+ * any path segments or control characters are stripped.
+ */
+export const parseContentDispositionFileName = (header: string | null | undefined): string | undefined => {
+  if (!header) return undefined;
+  const extended = header.match(/filename\*\s*=\s*(?:[^']*)'[^']*'([^;]+)/i);
+  const plain = header.match(/filename\s*=\s*(?:"([^"]*)"|([^;]*))/i);
+  let raw = extended?.[1] ?? plain?.[1] ?? plain?.[2];
+  if (!raw) return undefined;
+  raw = raw.trim().replace(/^"+|"+$/g, "");
+  try { raw = decodeURIComponent(raw); } catch { /* keep the raw value */ }
+  const bare = raw.split(/[\\/]/).pop()?.replace(/[\u0000-\u001f\u007f]/g, "").trim();
+  return bare ? bare.slice(0, 200) : undefined;
+};
+
+/** Extension hint for an inspected resource: filename beats URL beats type. */
+export const extensionHintFor = (
+  fileName: string | undefined,
+  finalUrl: string,
+  contentType: string,
+): SupportedExtension | undefined =>
+  (fileName ? extensionFrom(fileName) : undefined) ?? extensionFrom(finalUrl, contentType);
 
 const inspectPublicResource = async (value: string): Promise<ResourceInspection> => {
   let current = await assertPublicHttpUrl(value);
@@ -116,12 +152,17 @@ const inspectPublicResource = async (value: string): Promise<ResourceInspection>
       continue;
     }
     const length = Number(response.headers.get("content-length") || "");
+    const contentType = response.headers.get("content-type") || "";
+    const fileName = parseContentDispositionFileName(response.headers.get("content-disposition"));
+    const extensionHint = extensionHintFor(fileName, current.href, contentType);
     return {
       url: value,
       finalUrl: current.href,
       status: response.status,
-      contentType: response.headers.get("content-type") || "",
+      contentType,
       ...(Number.isFinite(length) && length > 0 ? { contentLength: length } : {}),
+      ...(fileName ? { fileName } : {}),
+      ...(extensionHint ? { extensionHint } : {}),
       redirectChain,
     };
   }
