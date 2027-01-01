@@ -296,7 +296,7 @@ export async function crawlForSupportedFiles(
     requestCount += 1;
     onProgress?.(`Crawl ${visited.size}/${policy.maxPages} · queue ${queue.length} · ${currentUrl.pathname}`);
     try {
-      const html = await fetchHtml(current, 20000, 3);
+      const html = await fetchHtml(current, 20000, 5);
       const title = titleFromHtml(html);
       const htmlLinks = extractHtmlLinks(html, current);
       crawledPages.push({ url: current, status: "visited", contentType: "text/html", title, discoveredFrom: undefined });

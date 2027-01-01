@@ -65,8 +65,13 @@ async function fetchHtmlOnce(url: string, timeoutMs: number): Promise<string> {
       headers: {
         Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
-        // a fresh connection per attempt avoids re-using a dead HTTP/2 stream
-        Connection: "close",
+        // Identify the app honestly but in a browser-compatible shape.
+        // The default React Native/OkHttp agent plus "Connection: close"
+        // gets its connection reset by some WordPress/Cloudflare hosts
+        // (java.net.SocketException: Connection reset, seen 2027-01-02
+        // on families.draftsperson.net), so neither is sent any more.
+        "User-Agent":
+          "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36 MM-Extract/2.0 (+free CAD/BIM and documentation discovery)",
       },
       signal: controller.signal,
     });
@@ -94,10 +99,12 @@ export function setServerFetchFallback(fn: ((url: string) => Promise<string>) | 
 export async function fetchHtml(url: string, timeoutMs = 20000, attempts = 4): Promise<string> {
   // Documentation sites often block browser CORS. When the app has registered the
   // server fetch route, use it first so every same-origin page can be crawled.
+  let serverError = "";
   if (serverFetchFallback) {
     try {
       return await serverFetchFallback(url);
-    } catch {
+    } catch (error) {
+      serverError = error instanceof Error ? error.message : String(error);
       /* fall through to the direct browser request below */
     }
   }
@@ -109,18 +116,20 @@ export async function fetchHtml(url: string, timeoutMs = 20000, attempts = 4): P
       lastError = error instanceof Error ? error : new Error(String(error));
       const transient = isTransientFetchError(lastError.message);
       if (!transient || attempt === attempts) break;
-      await sleep(600 * 2 ** (attempt - 1) + Math.random() * 300); // 0.6s, 1.2s, 2.4s ...
+      await sleep(1000 * 2 ** (attempt - 1) + Math.random() * 500); // 1s, 2s, 4s, 8s ...
     }
   }
   // second chance: the server's network stack does not share the phone's HTTP/2 problem
   if (serverFetchFallback && !/HTTP (404|410)/.test(lastError.message)) {
     try {
       return await serverFetchFallback(url);
-    } catch {
-      /* keep the original error below */
+    } catch (error) {
+      serverError = error instanceof Error ? error.message : String(error);
     }
   }
-  throw lastError;
+  throw serverError
+    ? new Error(`${lastError.message} (server fallback also failed: ${serverError.slice(0, 200)})`)
+    : lastError;
 }
 
 const SKIP_TITLES =
