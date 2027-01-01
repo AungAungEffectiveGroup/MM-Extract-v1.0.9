@@ -24,7 +24,7 @@ import {
   type PageDoc,
   type PageLink,
 } from "@/lib/mm-pipeline";
-import { buildV2Report, buildV2Reports, crawlForSupportedFiles, SUPPORTED_EXTENSIONS, type SupportedFileCandidate, type V2CrawlResult } from "@/lib/mm-v2-pipeline";
+import { buildV2Report, buildV2Reports, crawlForSupportedFiles, extensionFrom, SUPPORTED_EXTENSIONS, type SupportedFileCandidate, type V2CrawlResult } from "@/lib/mm-v2-pipeline";
 import { requestExportFolder, shareFile, writeExportFolder, writeZip } from "@/lib/mm-files";
 import * as LegacyFileSystem from "expo-file-system/legacy";
 import { trpc } from "@/lib/trpc";
@@ -73,6 +73,25 @@ const SAMPLE_CONTENT: ExtractedContent = {
   headings: ["Getting started", "Core concepts", "Related pages"],
   statusLabel: "Sample content",
   sourceType: "TEXT",
+};
+
+// Sensible MIME per extension for the Android export folder. CAD/BIM
+// downloads often arrive as application/octet-stream; .rfa/.rvt/.ifc have
+// no widely registered MIME type, so octet-stream is the honest value.
+const MIME_BY_EXTENSION: Record<string, string> = {
+  pdf: "application/pdf",
+  zip: "application/zip",
+  rar: "application/vnd.rar",
+  "7z": "application/x-7z-compressed",
+  epub: "application/epub+zip",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  dwg: "image/vnd.dwg",
+  dxf: "image/vnd.dxf",
+  rfa: "application/octet-stream",
+  rvt: "application/octet-stream",
+  ifc: "application/octet-stream",
 };
 
 const normalizeText = (value: string) =>
@@ -621,7 +640,8 @@ export default function HomeScreen() {
         respectRobots: true,
       }, () => v2CancelRef.current);
       const inspected: SupportedFileCandidate[] = [];
-      const ambiguous = result.files.filter((file) => file.source === "scripted-output" || !file.url.match(/\.(pdf|zip|rar|epub|pptx|docx|xlsx)(?:$|[?#])/i));
+      const directExtensionRe = new RegExp(`\\.(${SUPPORTED_EXTENSIONS.join("|")})(?:$|[?#])`, "i");
+      const ambiguous = result.files.filter((file) => file.extension === "unknown" || file.source === "scripted-output" || !directExtensionRe.test(file.url));
       const direct = result.files.filter((file) => !ambiguous.includes(file));
       inspected.push(...direct);
       for (let index = 0; index < ambiguous.length; index += 2) {
@@ -631,9 +651,14 @@ export default function HomeScreen() {
           try {
             const meta = await inspectResourceMutation.mutateAsync({ url: file.url });
             const type = meta.contentType.toLowerCase();
-            const ext = type.includes("pdf") ? "pdf" : type.includes("zip") ? "zip" : type.includes("rar") ? "rar" : type.includes("epub") ? "epub" : type.includes("presentation") || type.includes("powerpoint") ? "pptx" : type.includes("word") ? "docx" : type.includes("spreadsheet") || type.includes("excel") ? "xlsx" : undefined;
-            if (!ext || /^(image\/|text\/html|application\/xhtml)/i.test(type)) return null;
-            return { ...file, extension: ext as SupportedFileCandidate["extension"], finalUrl: meta.finalUrl, statusCode: meta.status, contentType: meta.contentType, redirectChain: meta.redirectChain, source: meta.redirectChain.length > 1 ? "redirect" : file.source };
+            // CAD/BIM files are often application/octet-stream; the
+            // Content-Disposition filename (meta.fileName / extensionHint)
+            // is what identifies them as .dwg/.rfa/etc.
+            const ext = meta.extensionHint
+              ?? (meta.fileName ? extensionFrom(meta.fileName) : undefined)
+              ?? extensionFrom(meta.finalUrl, type);
+            if (!ext || (/^(image\/|text\/html|application\/xhtml)/i.test(type) && !/dwg|dxf/.test(type))) return null;
+            return { ...file, extension: ext, fileName: meta.fileName ?? file.fileName, finalUrl: meta.finalUrl, statusCode: meta.status, contentType: meta.contentType, redirectChain: meta.redirectChain, source: meta.redirectChain.length > 1 ? "redirect" : file.source };
           } catch {
             return null;
           }
@@ -684,8 +709,17 @@ export default function HomeScreen() {
           const target = `${LegacyFileSystem.cacheDirectory}mmextract-v2-${Date.now()}-${index}`;
           const downloaded = await LegacyFileSystem.downloadAsync(file.finalUrl || file.url, target);
           const base64 = await LegacyFileSystem.readAsStringAsync(downloaded.uri, { encoding: LegacyFileSystem.EncodingType.Base64 });
-          const filename = `${String(index + 1).padStart(3, "0")}-${(file.title || file.extension).replace(/[^a-zA-Z0-9._-]+/g, "-").slice(0, 70)}.${file.extension}`;
-          await writeExportFolder([{ name: filename, data: { base64 }, mimeType: file.contentType || "application/octet-stream" }], folder);
+          // Preserve the original filename when inspection found one
+          // (e.g. "Furniture - Sofa - v2011.rfa"); index prefix avoids
+          // collisions between same-named files.
+          const originalName = file.fileName?.split(/[\\/]/).pop()?.replace(/[\u0000-\u001f\u007f]/g, "").trim();
+          const filename = originalName
+            ? `${String(index + 1).padStart(3, "0")}-${originalName.slice(0, 120)}`
+            : `${String(index + 1).padStart(3, "0")}-${(file.title || file.extension).replace(/[^a-zA-Z0-9._-]+/g, "-").slice(0, 70)}.${file.extension === "unknown" ? "bin" : file.extension}`;
+          const mimeType = file.contentType && file.contentType !== "application/octet-stream"
+            ? file.contentType
+            : MIME_BY_EXTENSION[file.extension] ?? "application/octet-stream";
+          await writeExportFolder([{ name: filename, data: { base64 }, mimeType }], folder);
           await LegacyFileSystem.deleteAsync(downloaded.uri, { idempotent: true });
           exported.push(file);
         } catch (error) {
@@ -851,12 +885,12 @@ export default function HomeScreen() {
       const allSelected = v2Files.length > 0 && v2Files.every((file) => v2SelectedUrls.includes(file.url));
       return (
         <View style={styles.tabBody}>
-          <Text style={styles.tabBodyTitle}>MM-Extract v2 · Supported files</Text>
-          <Text style={styles.tabBodyMeta}>{v2Result.crawledPages.length} pages · {v2Files.length} downloadable resources · same-domain only</Text>
+          <Text style={styles.tabBodyTitle}>MM-Extract v2 · Supported files (CAD/BIM + documents)</Text>
+          <Text style={styles.tabBodyMeta}>{v2Result.crawledPages.length} pages · {v2Files.length} downloadable resources · same-domain + allowlisted file hosts</Text>
           <View style={styles.deckSummaryCard}>
             <Text style={styles.deckSummaryTitle}>Crawl reports</Text>
             <Text style={styles.deckSummaryText}>Crawl-History.md, Found-urls.md, Sitemap.md နှင့် Report.md ကို MM Extract Export folder ထဲမှာ ထည့်ပေးပါမယ်။ Robots policy, request delay, redirect chain နှင့် failure status တွေကို မှတ်တမ်းတင်ထားပါမယ်။</Text>
-            <View style={styles.reviewStatsRow}><Text style={styles.reviewStatsText}>PDF/ZIP/RAR/EPUB</Text><Text style={styles.reviewStatsText}>PPTX/DOCX/XLSX</Text></View>
+            <View style={styles.reviewStatsRow}><Text style={styles.reviewStatsText}>DWG/DXF/RFA/RVT/IFC</Text><Text style={styles.reviewStatsText}>PDF/ZIP/RAR/7Z/EPUB</Text><Text style={styles.reviewStatsText}>PPTX/DOCX/XLSX</Text></View>
           </View>
           <View style={styles.deckActionRow}>
             <Pressable onPress={() => setV2SelectedUrls(allSelected ? [] : v2Files.map((file) => file.url))} style={({ pressed }) => [styles.deckActionButton, pressed && styles.pressed]}><Text style={styles.deckActionText}>{allSelected ? "အားလုံးဖယ်မယ်" : "အားလုံးရွေးမယ်"}</Text></Pressable>
@@ -868,8 +902,8 @@ export default function HomeScreen() {
               return <Pressable key={`${file.url}-${index}`} onPress={() => toggleV2File(file.url)} style={({ pressed }) => [styles.relatedRow, selected && { backgroundColor: palette.blueSoft }, pressed && styles.pressed]}>
                 <Ionicons name={selected ? "checkbox" : "square-outline"} size={26} color={selected ? palette.blue : palette.mutedDark} />
                 <View style={{ flex: 1 }}>
-                  <Text style={styles.relatedIndex}>{String(index + 1).padStart(3, "0")} · .{file.extension.toUpperCase()}</Text>
-                  <Text style={styles.relatedText} numberOfLines={2}>{file.title || file.url}</Text>
+                  <Text style={styles.relatedIndex}>{String(index + 1).padStart(3, "0")} · {file.extension === "unknown" ? "UNKNOWN" : `.${file.extension.toUpperCase()}`}</Text>
+                  <Text style={styles.relatedText} numberOfLines={2}>{file.fileName || file.title || file.url}</Text>
                   <Text style={styles.relatedUrl} numberOfLines={1}>{file.finalUrl || file.url}</Text>
                   <Text style={styles.relatedStatus}>{file.contentType || "content type unknown"} · {file.statusCode ? `HTTP ${file.statusCode}` : "not inspected"}{(file.redirectChain?.length ?? 0) > 1 ? " · redirected" : ""}</Text>
                 </View>
