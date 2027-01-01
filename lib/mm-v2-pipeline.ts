@@ -1,13 +1,26 @@
 import { decodeEntities, fetchHtml } from "./mm-pipeline";
 
-export const SUPPORTED_EXTENSIONS = ["pdf", "zip", "rar", "epub", "pptx", "docx", "xlsx"] as const;
+export const SUPPORTED_EXTENSIONS = [
+  "pdf", "zip", "rar", "7z", "epub", "pptx", "docx", "xlsx",
+  // CAD/BIM (Phase 1): CAD blocks, Revit families/models, IFC exchange files.
+  "dwg", "dxf", "rfa", "rvt", "ifc",
+] as const;
 export type SupportedExtension = (typeof SUPPORTED_EXTENSIONS)[number];
+/** A candidate whose real type is not known yet; never guess it (e.g. as PDF). */
+export type CandidateExtension = SupportedExtension | "unknown";
 
 export type V2CrawlPolicy = {
   maxPages?: number;
   requestDelayMs?: number;
   maxRequestsPerHost?: number;
   respectRobots?: boolean;
+  /**
+   * Exact hostnames (no wildcards) whose *file* links may be kept even when
+   * they are cross-origin to the crawled page. Page crawling itself always
+   * stays same-origin; this only stops real download links served from a
+   * verified sister/CDN host being discarded.
+   */
+  allowedFileHosts?: string[];
 };
 
 export type CrawlHistoryEntry = {
@@ -25,7 +38,9 @@ export type CrawlHistoryEntry = {
 export type SupportedFileCandidate = {
   url: string;
   finalUrl?: string;
-  extension: SupportedExtension;
+  extension: CandidateExtension;
+  /** Original filename from Content-Disposition, when inspection found one. */
+  fileName?: string;
   contentType?: string;
   statusCode?: number;
   title?: string;
@@ -51,10 +66,18 @@ const DEFAULT_POLICY: Required<V2CrawlPolicy> = {
   requestDelayMs: 900,
   maxRequestsPerHost: 650,
   respectRobots: true,
+  // Verified 2027-01-02 on live Tier 1 pages: Draftsperson's sister sites
+  // serve their own DWG blocks / RFA families (same-origin download links,
+  // application/octet-stream + Content-Disposition filename). Allowlisting
+  // these two exact hosts lets a crawl starting on one keep file links to
+  // the other. ARCAT is deliberately NOT listed: its pages were
+  // Cloudflare-blocked to direct fetching and its downloads sit under a
+  // licence agreement, so no ARCAT file host has been verified yet.
+  allowedFileHosts: ["blocks.draftsperson.net", "families.draftsperson.net"],
 };
 
 const EXTENSION_RE = /\.([a-z0-9]{2,8})(?:$|[?#])/i;
-const FILE_HINT_RE = /(?:download|export|attachment|document|file|resource|print|pdf|ebook|presentation|spreadsheet)/i;
+const FILE_HINT_RE = /(?:download|export|attachment|document|file|resource|print|pdf|ebook|presentation|spreadsheet|cad|bim|blocks?|famil(?:y|ies)|revit|dwg|dxf|rfa|rvt|ifc|wpdmdl)/i;
 const HTML_LIKE_RE = /(?:text\/html|application\/xhtml\+xml)/i;
 
 const normalize = (value: string) => {
@@ -63,18 +86,29 @@ const normalize = (value: string) => {
   return url.href.replace(/\/$/, "") || url.origin;
 };
 
-const extensionFrom = (url: string, contentType = ""): SupportedExtension | undefined => {
-  const match = url.match(EXTENSION_RE);
+/**
+ * Extension from a URL/filename first, then from content-type.
+ * Note: DWG/RFA downloads are very often served as application/octet-stream
+ * (verified on Draftsperson, 2027-01-02), so for those the filename from
+ * Content-Disposition is the reliable signal — pass it as `urlOrFileName`.
+ */
+export const extensionFrom = (urlOrFileName: string, contentType = ""): SupportedExtension | undefined => {
+  const match = urlOrFileName.match(EXTENSION_RE);
   const ext = match?.[1]?.toLowerCase();
   if (ext && (SUPPORTED_EXTENSIONS as readonly string[]).includes(ext)) return ext as SupportedExtension;
   const type = contentType.toLowerCase();
   if (type.includes("pdf")) return "pdf";
+  if (type.includes("7z") || type.includes("x-7z-compressed")) return "7z";
   if (type.includes("zip")) return "zip";
   if (type.includes("rar")) return "rar";
   if (type.includes("epub")) return "epub";
   if (type.includes("presentation") || type.includes("powerpoint")) return "pptx";
   if (type.includes("wordprocessing") || type.includes("msword")) return "docx";
   if (type.includes("spreadsheet") || type.includes("excel")) return "xlsx";
+  if (type.includes("dwg") || type.includes("acad") || type.includes("autocad")) return "dwg";
+  if (type.includes("dxf")) return "dxf";
+  if (type.includes("ifc") || type.includes("step")) return "ifc";
+  // No reliable content-type exists for .rfa/.rvt; filename must decide.
   return undefined;
 };
 
@@ -84,6 +118,18 @@ const titleFromHtml = (html: string) => {
 };
 
 const canVisit = (url: URL, origin: string) => url.origin === origin && (url.protocol === "http:" || url.protocol === "https:");
+
+/**
+ * May this link be kept as a downloadable-file candidate? Same-origin always;
+ * cross-origin only for an exact allowlisted hostname. This never widens
+ * page crawling, which stays same-origin via canVisit().
+ */
+export const isAllowedFileUrl = (url: URL, origin: string, allowedFileHosts: string[] = []): boolean => {
+  if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+  if (url.origin === origin) return true;
+  const host = url.hostname.toLowerCase();
+  return allowedFileHosts.some((allowed) => allowed.toLowerCase() === host);
+};
 
 const parseRobots = (text: string) => {
   const disallow: string[] = [];
@@ -100,7 +146,26 @@ const parseRobots = (text: string) => {
 
 const robotsAllows = (url: URL, disallow: string[]) => !disallow.some((rule) => rule === "/" || (rule && url.pathname.startsWith(rule)));
 
-const extractResourceUrls = (html: string, pageUrl: string): Array<{ url: string; label: string; source: SupportedFileCandidate["source"] }> => {
+/**
+ * Is this extension-less link probably a scripted download (to be resolved
+ * by inspection), rather than an ordinary page? Deliberately narrower than
+ * FILE_HINT_RE: the hostname must not count (families./blocks. hosts would
+ * hint every link), and neither may page paths like /download/<slug>/ or
+ * /download-category/... — Draftsperson detail pages live there, while the
+ * real download is the same path plus a signed ?wpdmdl= query.
+ */
+export const isScriptedDownloadLink = (target: URL, label: string): boolean => {
+  for (const key of target.searchParams.keys()) {
+    if (/^(wpdmdl|download|file|attachment|export)$/i.test(key)) return true;
+  }
+  const segments = target.pathname.split("/").filter(Boolean);
+  const last = segments[segments.length - 1] ?? "";
+  if (/^(download|export|attachment)$/i.test(last)) return true;
+  if (/\b(download|export|attachment)\b/i.test(label) && !/\/download-category\//i.test(target.pathname)) return true;
+  return false;
+};
+
+export const extractResourceUrls = (html: string, pageUrl: string): Array<{ url: string; label: string; source: SupportedFileCandidate["source"] }> => {
   const out: Array<{ url: string; label: string; source: SupportedFileCandidate["source"] }> = [];
   const seen = new Set<string>();
   const patterns = [
@@ -120,7 +185,7 @@ const extractResourceUrls = (html: string, pageUrl: string): Array<{ url: string
       seen.add(normalized);
       const ext = extensionFrom(normalized);
       const label = decodeEntities((match[2] ?? "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim()).slice(0, 240);
-      const source = ext ? "link" : FILE_HINT_RE.test(`${normalized} ${label}`) ? "scripted-output" : "link";
+      const source = ext ? "link" : isScriptedDownloadLink(target, label) ? "scripted-output" : "link";
       out.push({ url: normalized, label, source });
     }
   }
@@ -138,6 +203,48 @@ const extractHtmlLinks = (html: string, pageUrl: string): string[] => {
   }
   return [...links];
 };
+
+/**
+ * Pure discovery step for one page: turn its links into file candidates.
+ * Direct supported-extension links keep their extension; hinted download
+ * links with no extension (e.g. Draftsperson's signed ?wpdmdl= links, whose
+ * real .dwg/.rfa name only appears in Content-Disposition) stay "unknown"
+ * until server inspection resolves them — they are never guessed.
+ */
+export function fileCandidatesFromHtml(
+  html: string,
+  pageUrl: string,
+  origin: string,
+  allowedFileHosts: string[] = [],
+): SupportedFileCandidate[] {
+  const candidates: SupportedFileCandidate[] = [];
+  const seen = new Set<string>();
+  const push = (candidate: SupportedFileCandidate) => {
+    const key = normalize(candidate.url);
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push(candidate);
+  };
+  for (const resource of extractResourceUrls(html, pageUrl)) {
+    let target: URL;
+    try { target = new URL(resource.url); } catch { continue; }
+    if (!isAllowedFileUrl(target, origin, allowedFileHosts)) continue;
+    const ext = extensionFrom(resource.url);
+    if (ext) {
+      push({ url: resource.url, extension: ext, title: resource.label || undefined, discoveredFrom: pageUrl, source: resource.source });
+    } else if (resource.source === "scripted-output") {
+      push({ url: resource.url, extension: "unknown", title: resource.label || undefined, discoveredFrom: pageUrl, source: "scripted-output" });
+    }
+  }
+  for (const link of extractHtmlLinks(html, pageUrl)) {
+    let target: URL;
+    try { target = new URL(link); } catch { continue; }
+    if (!isAllowedFileUrl(target, origin, allowedFileHosts)) continue;
+    const ext = extensionFrom(link);
+    if (ext) push({ url: link, extension: ext, discoveredFrom: pageUrl, source: "link" });
+  }
+  return candidates;
+}
 
 export async function crawlForSupportedFiles(
   startUrl: string,
@@ -191,34 +298,22 @@ export async function crawlForSupportedFiles(
     try {
       const html = await fetchHtml(current, 20000, 3);
       const title = titleFromHtml(html);
-      const pageLinks = extractResourceUrls(html, current);
       const htmlLinks = extractHtmlLinks(html, current);
       crawledPages.push({ url: current, status: "visited", contentType: "text/html", title, discoveredFrom: undefined });
       allDiscovered.add(current);
-      for (const resource of pageLinks) {
-        let target: URL;
-        try { target = new URL(resource.url); } catch { continue; }
-        if (!canVisit(target, origin)) continue;
-        const ext = extensionFrom(resource.url);
-        if (ext) {
-          enqueueFile({ url: resource.url, extension: ext, title: resource.label || undefined, discoveredFrom: current, source: resource.source });
-          allDiscovered.add(resource.url);
-        } else if (resource.source === "scripted-output") {
-          // Preserve suspicious export/download links for the inspect phase; the server can resolve content-type and redirects.
-          allDiscovered.add(resource.url);
-          enqueueFile({ url: resource.url, extension: "pdf", title: resource.label || undefined, discoveredFrom: current, source: "scripted-output" });
-        }
+      // File candidates: same-origin, plus exact allowlisted file hosts.
+      // "unknown" candidates are preserved for the inspect phase, where the
+      // server resolves content-type / Content-Disposition / redirects.
+      for (const candidate of fileCandidatesFromHtml(html, current, origin, policy.allowedFileHosts)) {
+        enqueueFile(candidate);
+        allDiscovered.add(candidate.url);
       }
+      // Page crawling stays strictly same-origin.
       for (const link of htmlLinks) {
         const target = new URL(link);
         if (!canVisit(target, origin)) continue;
-        const ext = extensionFrom(link);
-        if (ext) {
-          enqueueFile({ url: link, extension: ext, discoveredFrom: current, source: "link" });
-          allDiscovered.add(link);
-          continue;
-        }
-        if (FILE_HINT_RE.test(link)) allDiscovered.add(link);
+        if (extensionFrom(link)) continue; // already a file candidate above
+        if (FILE_HINT_RE.test(`${target.pathname}${target.search}`)) allDiscovered.add(link);
         const normalized = normalize(link);
         if (!visited.has(normalized) && !queued.has(normalized) && robotsAllows(target, robotsDisallow)) {
           queued.add(normalized);
@@ -252,6 +347,8 @@ export async function crawlForSupportedFiles(
   };
 }
 
+const extensionLabel = (file: SupportedFileCandidate) => file.extension === "unknown" ? "unknown (pending inspect)" : `.${file.extension}`;
+
 const mdEscape = (value: string) => value.replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
 
 export function buildV2Reports(result: V2CrawlResult, generatedAt = new Date().toISOString()) {
@@ -284,7 +381,7 @@ export function buildV2Reports(result: V2CrawlResult, generatedAt = new Date().t
     "",
     "| Extension | URL | Discovered from | Source |",
     "|---|---|---|---|",
-    ...result.files.map((file) => `| .${file.extension} | ${mdEscape(file.finalUrl || file.url)} | ${mdEscape(file.discoveredFrom ?? "")} | ${file.source} |`),
+    ...result.files.map((file) => `| ${extensionLabel(file)} | ${mdEscape(file.finalUrl || file.url)} | ${mdEscape(file.discoveredFrom ?? "")} | ${file.source} |`),
     "",
     "## Other discovered URLs",
     "",
@@ -304,7 +401,7 @@ export function buildV2Reports(result: V2CrawlResult, generatedAt = new Date().t
     "",
     "## Supported downloadable files",
     "",
-    ...result.files.map((file, index) => `${index + 1}. [.${file.extension}](${file.finalUrl || file.url})`),
+    ...result.files.map((file, index) => `${index + 1}. [${extensionLabel(file)}](${file.finalUrl || file.url})`),
     ...(result.sitemapUrls.length ? ["", "## Sitemap references", "", ...result.sitemapUrls.map((url) => `- ${url}`)] : []),
   ].join("\n");
 
@@ -336,11 +433,12 @@ export function buildV2Report(result: V2CrawlResult, selected: SupportedFileCand
     `- Request delay: ${result.policy.requestDelayMs} ms minimum between requests`,
     `- Max host requests: ${result.policy.maxRequestsPerHost}`,
     `- robots.txt respected: ${result.policy.respectRobots ? "yes" : "no"}`,
+    `- Allowlisted cross-origin file hosts: ${result.policy.allowedFileHosts.join(", ") || "none"}`,
     "- No stealth evasion, credential bypass, brute force, or parallel flood requests were used.",
     "",
     "## Exported files",
     "",
-    ...exported.map((file) => `- [.${file.extension}](${file.finalUrl || file.url})`),
+    ...exported.map((file) => `- [${extensionLabel(file)}](${file.finalUrl || file.url})${file.fileName ? ` — ${file.fileName}` : ""}`),
     ...(failures.length ? ["", "## Export failures", "", ...failures.map((failure) => `- ${failure}`)] : []),
   ].join("\n");
 }
