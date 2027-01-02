@@ -1,45 +1,27 @@
-# MM Extract Phase 1.2 fix
+# MM Extract Phase 1.3 — fast detail-page fix (cumulative 1 + 1.1 + 1.2 + 1.3)
 
-## What was wrong (from the 2027-01-02 report)
-Phase 1.1 fixed fetching: the sofa page WAS visited. But 88 pages / 751 URLs
-were crawled and 0 files found, because:
-1. Signed download links (?wpdmdl=...) were queued as crawl pages, expanding
-   one detail page into a whole-site crawl (and robots.txt
-   "Disallow: /*?wpdmdl=" was not honored).
-2. Ambiguous candidates were resolved only by the server; the deployed
-   server runs older code with no filename for application/octet-stream
-   files, so every .rfa/.dwg candidate was silently dropped.
-
-## Fixes in this patch (client-side only, no server update needed)
-- Download links are never queued as crawl pages; robots query/wildcard
-  rules (/*?wpdmdl=) are honored.
-- If server inspection gives no extension, the app inspects directly
-  (HEAD, then 1-byte Range GET) and reads the Content-Disposition filename.
-- If still unresolved, the file stays visible as UNKNOWN (exports as .bin)
-  instead of disappearing.
-- Same signed file with different link params is inspected only once.
-- File download now sends the same browser-compatible headers as fetching.
-
-These files include Phase 1 + 1.1 + 1.2 together, so copying them over a
-repo that already has 1.1 is safe.
+## Why
+A Draftsperson detail page (e.g. /download/sofa/) links to home, categories
+and dozens of other detail pages, so the crawl walked the whole site
+(93 pages) before inspecting the one file on the page. Phase 1.3 crawls a
+detail page as a SINGLE page: collect its file candidates and finish.
+Category pages and ordinary sites (effectivegroup.org) crawl as before.
+Inspection is also capped at 60 ambiguous files per run (extras stay
+visible as UNKNOWN).
 
 ## Apply
-1. Unzip. Copy `lib\mm-pipeline.ts`, `lib\mm-v2-pipeline.ts`,
-   `app\(tabs)\index.tsx` (and optionally `tests\cad-bim-discovery.test.ts`)
-   into your repo, replacing the old files.
-2. Commit and push to `main`. GitHub Actions ("Build Android APK") starts
-   automatically. Wait for the green check.
-3. Download the new `mm-extract-apk` artifact, unzip, install
-   `mm-extract.apk` over the current app (do not uninstall first).
-4. Retest: paste https://families.draftsperson.net/download/sofa/
-   Tap Get Supported Files. It should finish much faster and show the sofa
-   as .RFA with its original filename (or UNKNOWN if inspection is blocked —
-   still selectable/exportable). Tick it and export.
-5. Also test https://blocks.draftsperson.net/download/1-seater-lounge/
-   Expect .DWG. Open both in Revit/AutoCAD.
-6. Note: a detail page still links to category/other detail pages, so the
-   crawl may visit linked pages — but download links no longer queue, so it
-   should not balloon like before. You can stop the crawl once your file
-   appears; found files are kept.
-
-Tests: TypeScript clean, 42 tests passing (6 new for this fix).
+1. Copy these files into your repo, replacing the old ones (same paths):
+   - app/(tabs)/index.tsx
+   - lib/mm-pipeline.ts
+   - lib/mm-v2-pipeline.ts
+   - server/routers.ts
+   - tests/cad-bim-discovery.test.ts
+2. Commit and push to `main`. GitHub Actions builds the APK automatically.
+3. Wait for green ✓, download the `mm-extract-apk` artifact, unzip.
+4. Back up your MM Extract Export folder first. If Android refuses to
+   install over the old app (signing difference, as before), uninstall
+   the old app after backup, then install the new APK.
+5. Retest https://families.draftsperson.net/download/sofa/
+   Expect: "Detail page mode" progress, finishes in seconds, 1 page,
+   1 file (.RFA with original filename, or UNKNOWN still exportable).
+   Then https://blocks.draftsperson.net/download/1-seater-lounge/ for .DWG.
