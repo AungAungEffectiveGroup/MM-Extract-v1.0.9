@@ -104,3 +104,96 @@ describe("Content-Disposition filename parsing", () => {
     expect(extensionHintFor(undefined, "https://example.com/download?id=9", "application/octet-stream")).toBeUndefined();
   });
 });
+
+// Phase 1.2 (2027-01-02): Kelvin's phone crawl visited the sofa page but
+// found 0 files — signed ?wpdmdl= links were queued as crawl pages and
+// every ambiguous candidate was dropped when the old server returned no
+// filename for application/octet-stream.
+import {
+  candidateKey,
+  inspectCandidateClientSide,
+  parseContentDispositionFileName as parseClientFileName,
+  resolveInspectedCandidate,
+  robotsAllows,
+  shouldEnqueueAsPage,
+  type SupportedFileCandidate,
+} from "../lib/mm-v2-pipeline";
+
+describe("Phase 1.2 robots query patterns", () => {
+  it("honors Disallow: /*?wpdmdl= against pathname+search", () => {
+    const rules = ["/search/", "/*?wpdmdl="];
+    expect(robotsAllows(new URL(`${FAMILIES}/download/sofa/?wpdmdl=2326&e=1&h=x`), rules)).toBe(false);
+    expect(robotsAllows(new URL(`${FAMILIES}/download/sofa/`), rules)).toBe(true);
+    expect(robotsAllows(new URL(`${FAMILIES}/search/sofa`), rules)).toBe(false);
+    expect(robotsAllows(new URL(`${FAMILIES}/download-category/furniture`), rules)).toBe(true);
+  });
+});
+
+describe("Phase 1.2 page enqueue predicate", () => {
+  it("never queues scripted downloads or file links as pages", () => {
+    expect(shouldEnqueueAsPage(new URL(`${FAMILIES}/download/sofa/?wpdmdl=2326&ind=0`))).toBe(false);
+    expect(shouldEnqueueAsPage(new URL(`${BLOCKS}/files/lounge.dwg`))).toBe(false);
+    expect(shouldEnqueueAsPage(new URL(`${FAMILIES}/download/sofa/`))).toBe(true);
+    expect(shouldEnqueueAsPage(new URL(`${FAMILIES}/download-category/furniture`))).toBe(true);
+  });
+
+  it("dedupes signed variants of the same file by wpdmdl id", () => {
+    const a = candidateKey(`${FAMILIES}/download/sofa/?wpdmdl=2326&ind=0&e=1&h=a`);
+    const b = candidateKey(`${FAMILIES}/download/sofa/?wpdmdl=2326&ind=1&e=2&h=b`);
+    const c = candidateKey(`${FAMILIES}/download/chair/?wpdmdl=99&ind=0`);
+    expect(a).toBe(b);
+    expect(a).not.toBe(c);
+  });
+});
+
+describe("Phase 1.2 client inspection fallback", () => {
+  const sofa: SupportedFileCandidate = {
+    url: `${FAMILIES}/download/sofa/?wpdmdl=2326&e=1&h=x`,
+    extension: "unknown",
+    title: "Download",
+    source: "scripted-output",
+  };
+  const headers = (map: Record<string, string>) => ({
+    get: (name: string) => map[name.toLowerCase()] ?? null,
+  });
+
+  it("resolves .rfa from HEAD Content-Disposition (octet-stream)", async () => {
+    const fetchImpl = async () => ({
+      ok: true, status: 200, url: sofa.url,
+      headers: headers({
+        "content-type": "application/octet-stream",
+        "content-disposition": `attachment; filename="Furniture - Sofa - v2011.rfa"; filename*=UTF-8''Furniture%20-%20Sofa%20-%20v2011.rfa`,
+      }),
+    });
+    const meta = await inspectCandidateClientSide(sofa.url, fetchImpl as never);
+    expect(meta?.fileName).toBe("Furniture - Sofa - v2011.rfa");
+    expect(meta?.extension).toBe("rfa");
+    expect(resolveInspectedCandidate(sofa, meta).extension).toBe("rfa");
+  });
+
+  it("falls back to Range GET when HEAD is refused", async () => {
+    const methods: string[] = [];
+    const fetchImpl = async (_url: string, init: { method: string }) => {
+      methods.push(init.method);
+      return init.method === "HEAD"
+        ? { ok: false, status: 405, url: sofa.url, headers: headers({}) }
+        : { ok: false, status: 206, url: sofa.url, headers: headers({
+            "content-type": "application/octet-stream",
+            "content-disposition": `attachment; filename="1seater_lounge.dwg"`,
+          }) };
+    };
+    const meta = await inspectCandidateClientSide(sofa.url, fetchImpl as never);
+    expect(methods).toEqual(["HEAD", "GET"]);
+    expect(meta?.extension).toBe("dwg");
+  });
+
+  it("keeps the candidate as unknown instead of dropping it", async () => {
+    const fetchImpl = async () => { throw new Error("Connection reset"); };
+    const meta = await inspectCandidateClientSide(sofa.url, fetchImpl as never);
+    expect(meta).toBeNull();
+    const kept = resolveInspectedCandidate(sofa, meta);
+    expect(kept.extension).toBe("unknown");
+    expect(kept.url).toBe(sofa.url);
+    expect(parseClientFileName(`attachment; filename*=UTF-8''Sofa%20v2011.rfa`)).toBe("Sofa v2011.rfa");
+  });
+});
