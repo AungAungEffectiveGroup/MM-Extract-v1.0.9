@@ -644,9 +644,14 @@ export default function HomeScreen() {
       const directExtensionRe = new RegExp(`\\.(${SUPPORTED_EXTENSIONS.join("|")})(?:$|[?#])`, "i");
       const ambiguousAll = result.files.filter((file) => file.extension === "unknown" || file.source === "scripted-output" || !directExtensionRe.test(file.url));
       // Same signed file, different volatile params: inspect once.
-      const ambiguous = Array.from(new Map(ambiguousAll.map((file) => [candidateKey(file.url), file])).values());
-      const direct = result.files.filter((file) => !ambiguous.includes(file));
-      inspected.push(...direct);
+      const deduped = Array.from(new Map(ambiguousAll.map((file) => [candidateKey(file.url), file])).values());
+      // Phase 1.3: cap inspection work on big category crawls. Anything
+      // past the cap stays visible as UNKNOWN instead of being dropped.
+      const MAX_INSPECT = 60;
+      const ambiguous = deduped.slice(0, MAX_INSPECT);
+      const uninspected = deduped.slice(MAX_INSPECT);
+      const direct = result.files.filter((file) => !deduped.includes(file));
+      inspected.push(...direct, ...uninspected);
       for (let index = 0; index < ambiguous.length; index += 2) {
         if (v2CancelRef.current) break;
         const pair = ambiguous.slice(index, index + 2);
