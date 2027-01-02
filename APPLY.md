@@ -1,27 +1,19 @@
-# MM Extract Phase 1.3 — fast detail-page fix (cumulative 1 + 1.1 + 1.2 + 1.3)
+# MM Extract Phase 1.4 fix (cumulative 1 + 1.1 + 1.2 + 1.3 + 1.4)
 
-## Why
-A Draftsperson detail page (e.g. /download/sofa/) links to home, categories
-and dozens of other detail pages, so the crawl walked the whole site
-(93 pages) before inspecting the one file on the page. Phase 1.3 crawls a
-detail page as a SINGLE page: collect its file candidates and finish.
-Category pages and ordinary sites (effectivegroup.org) crawl as before.
-Inspection is also capped at 60 ambiguous files per run (extras stay
-visible as UNKNOWN).
+Fixes: detail page fetch "Fetch request has been canceled" was not retried,
+and the old Manus server fallback (no crawl.fetchPage procedure) was tried
+first on every page. Now: canceled fetches retry with backoff, direct fetch
+goes first, server fallback only after direct fails and is disabled for the
+session if the procedure does not exist.
 
 ## Apply
-1. Copy these files into your repo, replacing the old ones (same paths):
-   - app/(tabs)/index.tsx
-   - lib/mm-pipeline.ts
-   - lib/mm-v2-pipeline.ts
-   - server/routers.ts
-   - tests/cad-bim-discovery.test.ts
-2. Commit and push to `main`. GitHub Actions builds the APK automatically.
-3. Wait for green ✓, download the `mm-extract-apk` artifact, unzip.
-4. Back up your MM Extract Export folder first. If Android refuses to
-   install over the old app (signing difference, as before), uninstall
-   the old app after backup, then install the new APK.
+1. Copy all files in this zip into your repo, replacing old ones (same paths).
+2. Commit and push to `main`. GitHub Actions "Build Android APK" starts automatically.
+3. When green, download the `mm-extract-apk` artifact and unzip.
+4. Back up your MM Extract Export folder. Uninstall/reinstall as you usually do
+   (signing), then install the new APK.
 5. Retest https://families.draftsperson.net/download/sofa/
-   Expect: "Detail page mode" progress, finishes in seconds, 1 page,
-   1 file (.RFA with original filename, or UNKNOWN still exportable).
-   Then https://blocks.draftsperson.net/download/1-seater-lounge/ for .DWG.
+   Expect: seconds, 1 page, 1 file (.RFA or UNKNOWN). Then lounge .DWG:
+   https://blocks.draftsperson.net/download/1-seater-lounge/
+6. If still 0 files, save Reports and send them — the failure note will show
+   the new error after retries.
