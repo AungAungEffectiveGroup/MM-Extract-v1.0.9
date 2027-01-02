@@ -66,10 +66,14 @@ export const BROWSER_COMPATIBLE_HEADERS: Record<string, string> = {
 
 // "stream was reset", "Network request failed", timeouts, 429/5xx are transient:
 // the HTTP/2 connection was dropped by the site, so waiting and retrying usually works.
-const isTransientFetchError = (message: string) =>
-  /stream was reset|reset|network request failed|failed to fetch|timed out|timeout|abort|socket|connection|HTTP (408|425|429|5\d\d)/i.test(
+export const isTransientFetchError = (message: string) =>
+  /stream was reset|reset|network request failed|failed to fetch|timed out|timeout|abort|cancell?ed|socket|connection|HTTP (408|425|429|5\d\d)/i.test(
     message,
   );
+
+/** Server has no such procedure (old Manus server): fallback can never work this session. */
+export const isServerFallbackUnavailable = (message: string) =>
+  /no procedure found|procedure.*not found|method not found/i.test(message);
 
 async function fetchHtmlOnce(url: string, timeoutMs: number): Promise<string> {
   const controller = new AbortController();
@@ -87,7 +91,8 @@ async function fetchHtmlOnce(url: string, timeoutMs: number): Promise<string> {
     }
     return body;
   } catch (error) {
-    if (error instanceof Error && error.name === "AbortError") throw new Error("Request timed out");
+    if (error instanceof Error && (error.name === "AbortError" || /cancell?ed|aborted/i.test(error.message)))
+      throw new Error("Request timed out (fetch canceled)");
     throw error;
   } finally {
     clearTimeout(timer);
@@ -96,22 +101,20 @@ async function fetchHtmlOnce(url: string, timeoutMs: number): Promise<string> {
 
 /** Optional fallback: let the server download the page (set by the app at startup). */
 let serverFetchFallback: ((url: string) => Promise<string>) | null = null;
+let serverFallbackDisabled = false;
 export function setServerFetchFallback(fn: ((url: string) => Promise<string>) | null) {
   serverFetchFallback = fn;
+  serverFallbackDisabled = false;
 }
+/** Test/diagnostic hook. */
+export const isServerFallbackDisabled = () => serverFallbackDisabled;
 
 export async function fetchHtml(url: string, timeoutMs = 20000, attempts = 4): Promise<string> {
-  // Documentation sites often block browser CORS. When the app has registered the
-  // server fetch route, use it first so every same-origin page can be crawled.
+  // Direct fetch first (Phase 1.4): the phone browser reaches these sites, and
+  // Kelvin's Manus server runs old code with no crawl.fetchPage procedure, so
+  // trying the server first only wasted time and failed every page. The server
+  // remains a fallback after direct attempts fail.
   let serverError = "";
-  if (serverFetchFallback) {
-    try {
-      return await serverFetchFallback(url);
-    } catch (error) {
-      serverError = error instanceof Error ? error.message : String(error);
-      /* fall through to the direct browser request below */
-    }
-  }
   let lastError: Error = new Error("Fetch failed");
   for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
@@ -124,11 +127,12 @@ export async function fetchHtml(url: string, timeoutMs = 20000, attempts = 4): P
     }
   }
   // second chance: the server's network stack does not share the phone's HTTP/2 problem
-  if (serverFetchFallback && !/HTTP (404|410)/.test(lastError.message)) {
+  if (serverFetchFallback && !serverFallbackDisabled && !/HTTP (404|410)/.test(lastError.message)) {
     try {
       return await serverFetchFallback(url);
     } catch (error) {
       serverError = error instanceof Error ? error.message : String(error);
+      if (isServerFallbackUnavailable(serverError)) serverFallbackDisabled = true;
     }
   }
   throw serverError
