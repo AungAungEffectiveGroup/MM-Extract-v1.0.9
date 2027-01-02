@@ -197,3 +197,30 @@ describe("Phase 1.2 client inspection fallback", () => {
     expect(parseClientFileName(`attachment; filename*=UTF-8''Sofa%20v2011.rfa`)).toBe("Sofa v2011.rfa");
   });
 });
+
+// Phase 1.3 (2027-01-02): detail page crawled whole site (93 pages) before
+// inspection. Detail pages now crawl as a single page.
+import { effectiveMaxPages, isDetailPageUrl } from "../lib/mm-v2-pipeline";
+
+describe("Phase 1.3 detail-page fast path", () => {
+  it("matches Draftsperson detail pages only", () => {
+    expect(isDetailPageUrl(new URL(`${FAMILIES}/download/sofa/`))).toBe(true);
+    expect(isDetailPageUrl(new URL(`${BLOCKS}/download/1-seater-lounge`))).toBe(true);
+    expect(isDetailPageUrl(new URL(`${FAMILIES}/download-category/furniture/`))).toBe(false);
+    expect(isDetailPageUrl(new URL(`${FAMILIES}/`))).toBe(false);
+    expect(isDetailPageUrl(new URL(`${FAMILIES}/download/sofa/?wpdmdl=2326&e=1&h=x`))).toBe(false);
+    expect(isDetailPageUrl(new URL("https://www.effectivegroup.org/download/sofa/"))).toBe(false);
+    expect(isDetailPageUrl(new URL(`${FAMILIES}/download/`))).toBe(false);
+    expect(isDetailPageUrl(new URL(`${FAMILIES}/download/sofa/extra/`))).toBe(false);
+  });
+
+  it("caps detail crawls at 1 page, leaves other crawls at policy cap", () => {
+    const policy = {
+      maxPages: 500, requestDelayMs: 900, maxRequestsPerHost: 650,
+      respectRobots: true, allowedFileHosts: ["blocks.draftsperson.net", "families.draftsperson.net"],
+    };
+    expect(effectiveMaxPages(new URL(`${FAMILIES}/download/sofa/`), policy)).toBe(1);
+    expect(effectiveMaxPages(new URL(`${FAMILIES}/download-category/furniture/`), policy)).toBe(500);
+    expect(effectiveMaxPages(new URL("https://www.effectivegroup.org/"), policy)).toBe(500);
+  });
+});
