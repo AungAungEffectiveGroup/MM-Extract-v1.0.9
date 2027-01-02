@@ -50,6 +50,20 @@ const normalizeUrl = (value: string) => {
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+/**
+ * Headers shared by page fetching, client-side file inspection and file
+ * download. Identify the app honestly but in a browser-compatible shape:
+ * the default React Native/OkHttp agent plus "Connection: close" gets its
+ * connection reset by some WordPress/Cloudflare hosts
+ * (java.net.SocketException: Connection reset, seen 2027-01-02 on
+ * families.draftsperson.net), so neither is sent.
+ */
+export const BROWSER_COMPATIBLE_HEADERS: Record<string, string> = {
+  "Accept-Language": "en-US,en;q=0.9",
+  "User-Agent":
+    "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36 MM-Extract/2.0 (+free CAD/BIM and documentation discovery)",
+};
+
 // "stream was reset", "Network request failed", timeouts, 429/5xx are transient:
 // the HTTP/2 connection was dropped by the site, so waiting and retrying usually works.
 const isTransientFetchError = (message: string) =>
@@ -62,17 +76,7 @@ async function fetchHtmlOnce(url: string, timeoutMs: number): Promise<string> {
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(url, {
-      headers: {
-        Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.9",
-        // Identify the app honestly but in a browser-compatible shape.
-        // The default React Native/OkHttp agent plus "Connection: close"
-        // gets its connection reset by some WordPress/Cloudflare hosts
-        // (java.net.SocketException: Connection reset, seen 2027-01-02
-        // on families.draftsperson.net), so neither is sent any more.
-        "User-Agent":
-          "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36 MM-Extract/2.0 (+free CAD/BIM and documentation discovery)",
-      },
+      headers: { Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8", ...BROWSER_COMPATIBLE_HEADERS },
       signal: controller.signal,
     });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);

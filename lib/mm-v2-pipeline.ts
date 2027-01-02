@@ -1,4 +1,4 @@
-import { decodeEntities, fetchHtml } from "./mm-pipeline";
+import { BROWSER_COMPATIBLE_HEADERS, decodeEntities, fetchHtml } from "./mm-pipeline";
 
 export const SUPPORTED_EXTENSIONS = [
   "pdf", "zip", "rar", "7z", "epub", "pptx", "docx", "xlsx",
@@ -144,7 +144,27 @@ const parseRobots = (text: string) => {
   return disallow;
 };
 
-const robotsAllows = (url: URL, disallow: string[]) => !disallow.some((rule) => rule === "/" || (rule && url.pathname.startsWith(rule)));
+/**
+ * Robots matching (Phase 1.2): rules may contain "*" wildcards and a query
+ * part, e.g. Draftsperson's "Disallow: /\*?wpdmdl=" (signed download links
+ * must not be crawled). Match such rules against pathname+search; plain
+ * path rules keep the old prefix behaviour. A trailing "$" anchors the end.
+ */
+export const robotsRuleMatches = (url: URL, rule: string): boolean => {
+  if (!rule) return false;
+  if (rule === "/") return true;
+  const target = rule.includes("?") || rule.includes("*") ? `${url.pathname}${url.search}` : url.pathname;
+  if (!rule.includes("*") && !rule.endsWith("$")) return target.startsWith(rule);
+  const anchored = rule.endsWith("$");
+  const pattern = (anchored ? rule.slice(0, -1) : rule)
+    .split("*")
+    .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .join(".*");
+  return new RegExp(`^${pattern}${anchored ? "$" : ""}`).test(target);
+};
+
+export const robotsAllows = (url: URL, disallow: string[]): boolean =>
+  !disallow.some((rule) => robotsRuleMatches(url, rule));
 
 /**
  * Is this extension-less link probably a scripted download (to be resolved
@@ -164,6 +184,116 @@ export const isScriptedDownloadLink = (target: URL, label: string): boolean => {
   if (/\b(download|export|attachment)\b/i.test(label) && !/\/download-category\//i.test(target.pathname)) return true;
   return false;
 };
+
+/**
+ * Dedupe key for a file candidate. Signed download links for the same file
+ * differ only in volatile params (Draftsperson: ?wpdmdl=<id>&ind=<n>&e=..&h=..),
+ * so key those by host+path+wpdmdl id; everything else by normalized URL.
+ */
+export const candidateKey = (value: string): string => {
+  try {
+    const url = new URL(value);
+    const wpdmdl = url.searchParams.get("wpdmdl");
+    if (wpdmdl) return `${url.origin}${url.pathname}?wpdmdl=${wpdmdl}`;
+  } catch { /* fall through */ }
+  return normalize(value);
+};
+
+/**
+ * May this link be queued as a crawl *page*? Never for direct file links or
+ * scripted downloads (?wpdmdl= etc.): those are file candidates, and
+ * queueing them made one detail page expand into a whole-site crawl
+ * (88 pages / 751 URLs, 2027-01-02) while robots-disallowed download URLs
+ * were fetched as pages. Ordinary detail/category pages still queue.
+ */
+export const shouldEnqueueAsPage = (target: URL, label = ""): boolean =>
+  !extensionFrom(target.href) && !isScriptedDownloadLink(target, label);
+
+/** Parse a filename from Content-Disposition (RFC 5987 filename*= preferred). */
+export const parseContentDispositionFileName = (header: string | null | undefined): string | undefined => {
+  if (!header) return undefined;
+  const extended = header.match(/filename\*\s*=\s*(?:[^']*)'[^']*'([^;]+)/i);
+  const plain = header.match(/filename\s*=\s*(?:"([^"]*)"|([^;]*))/i);
+  let raw = extended?.[1] ?? plain?.[1] ?? plain?.[2];
+  if (!raw) return undefined;
+  raw = raw.trim().replace(/^"+|"+$/g, "");
+  try { raw = decodeURIComponent(raw); } catch { /* keep the raw value */ }
+  const bare = raw.split(/[\\/]/).pop()?.replace(/[\u0000-\u001f\u007f]/g, "").trim();
+  return bare ? bare.slice(0, 200) : undefined;
+};
+
+export type ClientInspection = {
+  finalUrl: string;
+  status: number;
+  contentType: string;
+  fileName?: string;
+  extension?: SupportedExtension;
+};
+
+/** Resolve an inspection result into a candidate; never drop it (Phase 1.2). */
+export const resolveInspectedCandidate = (
+  file: SupportedFileCandidate,
+  meta: ClientInspection | null,
+): SupportedFileCandidate => {
+  if (!meta) return { ...file, extension: file.extension === "unknown" ? "unknown" : file.extension };
+  const ext = meta.extension
+    ?? (meta.fileName ? extensionFrom(meta.fileName) : undefined)
+    ?? extensionFrom(meta.finalUrl, meta.contentType);
+  return {
+    ...file,
+    extension: ext ?? "unknown",
+    fileName: meta.fileName ?? file.fileName,
+    finalUrl: meta.finalUrl,
+    statusCode: meta.status,
+    contentType: meta.contentType || file.contentType,
+  };
+};
+
+/**
+ * Client-side inspection fallback (Phase 1.2): the deployed server may run
+ * older code without fileName/extensionHint, which dropped every
+ * application/octet-stream CAD/BIM candidate. Ask the file host directly:
+ * HEAD first, then a 1-byte Range GET. Only headers are read; the signed
+ * link is the one the user is about to download, never bulk-fetched.
+ */
+export async function inspectCandidateClientSide(
+  url: string,
+  fetchImpl: typeof fetch = fetch,
+  timeoutMs = 15000,
+): Promise<ClientInspection | null> {
+  const attempts: Array<Record<string, string>> = [{}, { Range: "bytes=0-0" }];
+  for (let i = 0; i < attempts.length; i++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetchImpl(url, {
+        method: i === 0 ? "HEAD" : "GET",
+        headers: { Accept: "*/*", ...BROWSER_COMPATIBLE_HEADERS, ...attempts[i] },
+        signal: controller.signal,
+      });
+      const contentType = response.headers.get("content-type") || "";
+      const fileName = parseContentDispositionFileName(response.headers.get("content-disposition"));
+      const finalUrl = response.url || url;
+      if (response.ok || response.status === 206 || fileName) {
+        return {
+          finalUrl,
+          status: response.status,
+          contentType,
+          ...(fileName ? { fileName } : {}),
+          ...((fileName ? extensionFrom(fileName) : undefined) ?? extensionFrom(finalUrl, contentType)
+            ? { extension: (fileName ? extensionFrom(fileName) : undefined) ?? extensionFrom(finalUrl, contentType) }
+            : {}),
+        };
+      }
+      // HEAD refused (405/501 etc.): fall through to the Range GET.
+    } catch {
+      // Network error: try the Range GET, then give up (caller keeps unknown).
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return null;
+}
 
 export const extractResourceUrls = (html: string, pageUrl: string): Array<{ url: string; label: string; source: SupportedFileCandidate["source"] }> => {
   const out: Array<{ url: string; label: string; source: SupportedFileCandidate["source"] }> = [];
@@ -220,7 +350,7 @@ export function fileCandidatesFromHtml(
   const candidates: SupportedFileCandidate[] = [];
   const seen = new Set<string>();
   const push = (candidate: SupportedFileCandidate) => {
-    const key = normalize(candidate.url);
+    const key = candidateKey(candidate.url);
     if (seen.has(key)) return;
     seen.add(key);
     candidates.push(candidate);
@@ -279,7 +409,7 @@ export async function crawlForSupportedFiles(
   }
 
   const enqueueFile = (candidate: SupportedFileCandidate) => {
-    const key = normalize(candidate.finalUrl || candidate.url);
+    const key = candidateKey(candidate.finalUrl || candidate.url);
     if (!fileMap.has(key)) fileMap.set(key, candidate);
   };
 
@@ -312,7 +442,9 @@ export async function crawlForSupportedFiles(
       for (const link of htmlLinks) {
         const target = new URL(link);
         if (!canVisit(target, origin)) continue;
-        if (extensionFrom(link)) continue; // already a file candidate above
+        // File links and scripted downloads (?wpdmdl=) are candidates
+        // above, never crawl pages (Phase 1.2).
+        if (!shouldEnqueueAsPage(target)) continue;
         if (FILE_HINT_RE.test(`${target.pathname}${target.search}`)) allDiscovered.add(link);
         const normalized = normalize(link);
         if (!visited.has(normalized) && !queued.has(normalized) && robotsAllows(target, robotsDisallow)) {
