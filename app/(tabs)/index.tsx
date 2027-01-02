@@ -12,6 +12,7 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import { StatusBar } from "expo-status-bar";
 import {
+  BROWSER_COMPATIBLE_HEADERS,
   composeMarkdown,
   crawlSameOrigin,
   findDuplicates,
@@ -24,7 +25,7 @@ import {
   type PageDoc,
   type PageLink,
 } from "@/lib/mm-pipeline";
-import { buildV2Report, buildV2Reports, crawlForSupportedFiles, extensionFrom, SUPPORTED_EXTENSIONS, type SupportedFileCandidate, type V2CrawlResult } from "@/lib/mm-v2-pipeline";
+import { buildV2Report, buildV2Reports, candidateKey, crawlForSupportedFiles, extensionFrom, inspectCandidateClientSide, resolveInspectedCandidate, SUPPORTED_EXTENSIONS, type SupportedFileCandidate, type V2CrawlResult } from "@/lib/mm-v2-pipeline";
 import { requestExportFolder, shareFile, writeExportFolder, writeZip } from "@/lib/mm-files";
 import * as LegacyFileSystem from "expo-file-system/legacy";
 import { trpc } from "@/lib/trpc";
@@ -641,13 +642,16 @@ export default function HomeScreen() {
       }, () => v2CancelRef.current);
       const inspected: SupportedFileCandidate[] = [];
       const directExtensionRe = new RegExp(`\\.(${SUPPORTED_EXTENSIONS.join("|")})(?:$|[?#])`, "i");
-      const ambiguous = result.files.filter((file) => file.extension === "unknown" || file.source === "scripted-output" || !directExtensionRe.test(file.url));
+      const ambiguousAll = result.files.filter((file) => file.extension === "unknown" || file.source === "scripted-output" || !directExtensionRe.test(file.url));
+      // Same signed file, different volatile params: inspect once.
+      const ambiguous = Array.from(new Map(ambiguousAll.map((file) => [candidateKey(file.url), file])).values());
       const direct = result.files.filter((file) => !ambiguous.includes(file));
       inspected.push(...direct);
       for (let index = 0; index < ambiguous.length; index += 2) {
         if (v2CancelRef.current) break;
         const pair = ambiguous.slice(index, index + 2);
-        const resolved = await Promise.all(pair.map(async (file): Promise<SupportedFileCandidate | null> => {
+        const resolved = await Promise.all(pair.map(async (file): Promise<SupportedFileCandidate> => {
+          // 1) Server inspection (when the deployed server is current).
           try {
             const meta = await inspectResourceMutation.mutateAsync({ url: file.url });
             const type = meta.contentType.toLowerCase();
@@ -657,16 +661,25 @@ export default function HomeScreen() {
             const ext = meta.extensionHint
               ?? (meta.fileName ? extensionFrom(meta.fileName) : undefined)
               ?? extensionFrom(meta.finalUrl, type);
-            if (!ext || (/^(image\/|text\/html|application\/xhtml)/i.test(type) && !/dwg|dxf/.test(type))) return null;
-            return { ...file, extension: ext, fileName: meta.fileName ?? file.fileName, finalUrl: meta.finalUrl, statusCode: meta.status, contentType: meta.contentType, redirectChain: meta.redirectChain, source: meta.redirectChain.length > 1 ? "redirect" : file.source };
+            if (ext && !(/^(image\/|text\/html|application\/xhtml)/i.test(type) && !/dwg|dxf/.test(type))) {
+              return { ...file, extension: ext, fileName: meta.fileName ?? file.fileName, finalUrl: meta.finalUrl, statusCode: meta.status, contentType: meta.contentType, redirectChain: meta.redirectChain, source: meta.redirectChain.length > 1 ? "redirect" : file.source };
+            }
+            // Older server code returns no fileName/extensionHint for
+            // octet-stream files; fall through to client inspection
+            // instead of dropping the candidate (Phase 1.2).
           } catch {
-            return null;
+            // Server unreachable: fall through to client inspection.
           }
+          // 2) Client-side HEAD / 1-byte Range inspection.
+          const clientMeta = await inspectCandidateClientSide(file.url).catch(() => null);
+          // 3) Still unresolved: keep it visible/selectable as UNKNOWN
+          // (exports as .bin) rather than silently losing the file.
+          return resolveInspectedCandidate(file, clientMeta);
         }));
-        inspected.push(...resolved.filter((file): file is SupportedFileCandidate => Boolean(file)));
+        inspected.push(...resolved);
         setV2Progress(`Resource ${Math.min(index + 2, ambiguous.length)}/${ambiguous.length} စစ်ပြီးပါပြီ`);
       }
-      const unique = Array.from(new Map(inspected.map((file) => [`${file.finalUrl || file.url}|${file.extension}`, file])).values());
+      const unique = Array.from(new Map(inspected.map((file) => [`${candidateKey(file.finalUrl || file.url)}|${file.extension}`, file])).values());
       const filteredResult: V2CrawlResult = { ...result, files: unique };
       setV2Result(filteredResult);
       setV2Files(unique);
@@ -707,7 +720,7 @@ export default function HomeScreen() {
         setV2Progress(`File ${index + 1}/${selected.length} download လုပ်နေပါသည်`);
         try {
           const target = `${LegacyFileSystem.cacheDirectory}mmextract-v2-${Date.now()}-${index}`;
-          const downloaded = await LegacyFileSystem.downloadAsync(file.finalUrl || file.url, target);
+          const downloaded = await LegacyFileSystem.downloadAsync(file.finalUrl || file.url, target, { headers: BROWSER_COMPATIBLE_HEADERS });
           const base64 = await LegacyFileSystem.readAsStringAsync(downloaded.uri, { encoding: LegacyFileSystem.EncodingType.Base64 });
           // Preserve the original filename when inspection found one
           // (e.g. "Furniture - Sofa - v2011.rfa"); index prefix avoids
