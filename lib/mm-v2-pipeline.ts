@@ -209,6 +209,30 @@ export const candidateKey = (value: string): string => {
 export const shouldEnqueueAsPage = (target: URL, label = ""): boolean =>
   !extensionFrom(target.href) && !isScriptedDownloadLink(target, label);
 
+/**
+ * Phase 1.3 fast path: a download *detail* page on an allowlisted host
+ * (Draftsperson /download/<slug>/). Such a page links to home, categories
+ * and dozens of other detail pages, so crawling its page links walks the
+ * whole site (93 pages, 2027-01-02) before the one file on it is inspected.
+ * Detail pages are crawled as a single page: collect their file candidates
+ * and finish. Category pages (/download-category/...) and ordinary
+ * documentation sites do not match and crawl normally.
+ */
+export const isDetailPageUrl = (
+  target: URL,
+  allowedFileHosts: string[] = DEFAULT_POLICY.allowedFileHosts,
+): boolean => {
+  if (target.protocol !== "http:" && target.protocol !== "https:") return false;
+  if (target.searchParams.has("wpdmdl")) return false; // the download itself
+  const host = target.hostname.toLowerCase();
+  if (!allowedFileHosts.some((allowed) => allowed.toLowerCase() === host)) return false;
+  return /^\/download\/[^/]+\/?$/i.test(target.pathname);
+};
+
+/** Page cap for a crawl: 1 for a detail page, the policy cap otherwise. */
+export const effectiveMaxPages = (start: URL, policy: Required<V2CrawlPolicy>): number =>
+  isDetailPageUrl(start, policy.allowedFileHosts) ? 1 : policy.maxPages;
+
 /** Parse a filename from Content-Disposition (RFC 5987 filename*= preferred). */
 export const parseContentDispositionFileName = (header: string | null | undefined): string | undefined => {
   if (!header) return undefined;
@@ -386,6 +410,9 @@ export async function crawlForSupportedFiles(
   const start = normalize(startUrl);
   const startObject = new URL(start);
   const origin = startObject.origin;
+  // Phase 1.3: detail pages crawl as one page only (see isDetailPageUrl).
+  const singlePage = isDetailPageUrl(startObject, policy.allowedFileHosts);
+  const maxPages = effectiveMaxPages(startObject, policy);
   const queue = [start];
   const queued = new Set(queue);
   const visited = new Set<string>();
@@ -413,7 +440,8 @@ export async function crawlForSupportedFiles(
     if (!fileMap.has(key)) fileMap.set(key, candidate);
   };
 
-  while (!shouldStop?.() && queue.length > 0 && visited.size < policy.maxPages && requestCount < policy.maxRequestsPerHost) {
+  if (singlePage) onProgress?.("Detail page mode · ဒီ page တစ်ခုတည်းကိုပဲ စစ်ပါမယ် (single page, no site crawl)");
+  while (!shouldStop?.() && queue.length > 0 && visited.size < maxPages && requestCount < policy.maxRequestsPerHost) {
     const current = queue.shift()!;
     queued.delete(current);
     if (visited.has(current)) continue;
@@ -424,7 +452,9 @@ export async function crawlForSupportedFiles(
     }
     visited.add(current);
     requestCount += 1;
-    onProgress?.(`Crawl ${visited.size}/${policy.maxPages} · queue ${queue.length} · ${currentUrl.pathname}`);
+    onProgress?.(singlePage
+      ? `Detail page · ${currentUrl.pathname} · file candidates ရှာနေပါသည်`
+      : `Crawl ${visited.size}/${maxPages} · queue ${queue.length} · ${currentUrl.pathname}`);
     try {
       const html = await fetchHtml(current, 20000, 5);
       const title = titleFromHtml(html);
@@ -438,8 +468,9 @@ export async function crawlForSupportedFiles(
         enqueueFile(candidate);
         allDiscovered.add(candidate.url);
       }
-      // Page crawling stays strictly same-origin.
-      for (const link of htmlLinks) {
+      // Page crawling stays strictly same-origin. Detail-page mode queues
+      // no page links at all: this page's candidates are the whole job.
+      for (const link of singlePage ? [] : htmlLinks) {
         const target = new URL(link);
         if (!canVisit(target, origin)) continue;
         // File links and scripted downloads (?wpdmdl=) are candidates
