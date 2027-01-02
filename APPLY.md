@@ -1,27 +1,45 @@
-# Phase 1 patch — CAD/BIM discovery in MM Extract
+# MM Extract Phase 1.2 fix
 
-Base: MM-Extract-v1.0.9 repo at commit `2130dde` ("fix: restrict supported files and add crawl stop action").
-Built/tested 2027-01-02 with Kelvin's approval. Nothing was committed or pushed.
+## What was wrong (from the 2027-01-02 report)
+Phase 1.1 fixed fetching: the sofa page WAS visited. But 88 pages / 751 URLs
+were crawled and 0 files found, because:
+1. Signed download links (?wpdmdl=...) were queued as crawl pages, expanding
+   one detail page into a whole-site crawl (and robots.txt
+   "Disallow: /*?wpdmdl=" was not honored).
+2. Ambiguous candidates were resolved only by the server; the deployed
+   server runs older code with no filename for application/octet-stream
+   files, so every .rfa/.dwg candidate was silently dropped.
 
-## Files in this zip (copy over the repo root, keeping paths)
+## Fixes in this patch (client-side only, no server update needed)
+- Download links are never queued as crawl pages; robots query/wildcard
+  rules (/*?wpdmdl=) are honored.
+- If server inspection gives no extension, the app inspects directly
+  (HEAD, then 1-byte Range GET) and reads the Content-Disposition filename.
+- If still unresolved, the file stays visible as UNKNOWN (exports as .bin)
+  instead of disappearing.
+- Same signed file with different link params is inspected only once.
+- File download now sends the same browser-compatible headers as fetching.
 
-- `lib/mm-v2-pipeline.ts` — CAD/BIM extensions (dwg/dxf/rfa/rvt/ifc + 7z), "unknown" extension instead of guessed PDF, allowlisted cross-origin file hosts, pure `fileCandidatesFromHtml` discovery helper.
-- `server/routers.ts` — `inspectResource` now also returns `fileName` (Content-Disposition) and `extensionHint`.
-- `app/(tabs)/index.tsx` — ambiguous-file resolution for the new types (incl. octet-stream via inspected filename), original filename preserved on export, MIME map, CAD/BIM wording.
-- `tests/cad-bim-discovery.test.ts` — new unit tests (11 tests).
+These files include Phase 1 + 1.1 + 1.2 together, so copying them over a
+repo that already has 1.1 is safe.
 
 ## Apply
+1. Unzip. Copy `lib\mm-pipeline.ts`, `lib\mm-v2-pipeline.ts`,
+   `app\(tabs)\index.tsx` (and optionally `tests\cad-bim-discovery.test.ts`)
+   into your repo, replacing the old files.
+2. Commit and push to `main`. GitHub Actions ("Build Android APK") starts
+   automatically. Wait for the green check.
+3. Download the new `mm-extract-apk` artifact, unzip, install
+   `mm-extract.apk` over the current app (do not uninstall first).
+4. Retest: paste https://families.draftsperson.net/download/sofa/
+   Tap Get Supported Files. It should finish much faster and show the sofa
+   as .RFA with its original filename (or UNKNOWN if inspection is blocked —
+   still selectable/exportable). Tick it and export.
+5. Also test https://blocks.draftsperson.net/download/1-seater-lounge/
+   Expect .DWG. Open both in Revit/AutoCAD.
+6. Note: a detail page still links to category/other detail pages, so the
+   crawl may visit linked pages — but download links no longer queue, so it
+   should not balloon like before. You can stop the crawl once your file
+   appears; found files are kept.
 
-1. Unzip over a clean checkout of the repo (same paths overwrite).
-2. Install: `pnpm install --frozen-lockfile` (pnpm 9.12.0; in the test environment this was run as `npx --yes pnpm@9.12.0 install --frozen-lockfile`).
-3. Test: `pnpm test` — expect 36 passed, 1 skipped.
-4. Typecheck: `pnpm check` — expect clean.
-5. Build the Android APK the usual way (Manus Dashboard / EAS preview / GitHub Actions) — not done in Phase 1.
-
-## Try it
-
-Paste a Draftsperson detail page URL, e.g. `https://families.draftsperson.net/download/sofa/`
-or `https://blocks.draftsperson.net/download/1-seater-lounge/`, run "Get Supported Files",
-tick the file, export. The exported file should keep its original name
-(e.g. `001-Furniture - Sofa - v2011.rfa`). Signed download links expire, so
-discover and export in the same session.
+Tests: TypeScript clean, 42 tests passing (6 new for this fix).
