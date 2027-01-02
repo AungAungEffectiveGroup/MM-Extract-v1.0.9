@@ -224,3 +224,45 @@ describe("Phase 1.3 detail-page fast path", () => {
     expect(effectiveMaxPages(new URL("https://www.effectivegroup.org/"), policy)).toBe(500);
   });
 });
+
+// Phase 1.4 (2027-01-02): sofa detail fetch failed once with
+// "Fetch request has been canceled" and was not retried; server fallback
+// (old Manus server, no crawl.fetchPage) was tried first every page.
+import { fetchHtml, isServerFallbackDisabled, isServerFallbackUnavailable, isTransientFetchError, setServerFetchFallback } from "../lib/mm-pipeline";
+import { vi, afterEach } from "vitest";
+
+describe("Phase 1.4 fetch reliability", () => {
+  afterEach(() => { vi.unstubAllGlobals(); setServerFetchFallback(null); });
+
+  it("treats canceled/cancelled as transient, 404 as permanent", () => {
+    expect(isTransientFetchError("Fetch request has been canceled")).toBe(true);
+    expect(isTransientFetchError("Fetch request has been cancelled")).toBe(true);
+    expect(isTransientFetchError("HTTP 404")).toBe(false);
+    expect(isServerFallbackUnavailable('No procedure found on path "crawl.fetchPage"')).toBe(true);
+    expect(isServerFallbackUnavailable("HTTP 500")).toBe(false);
+  });
+
+  it("retries a canceled direct fetch and succeeds without server", async () => {
+    let calls = 0;
+    vi.stubGlobal("fetch", async () => {
+      calls++;
+      if (calls === 1) throw new Error("Fetch request has been canceled");
+      return { ok: true, status: 200, headers: { get: () => "text/html" }, text: async () => "<html>sofa</html>" };
+    });
+    const server = vi.fn(async () => "<html>server</html>");
+    setServerFetchFallback(server);
+    await expect(fetchHtml("https://families.draftsperson.net/download/sofa/", 1000, 3)).resolves.toContain("sofa");
+    expect(calls).toBe(2);
+    expect(server).not.toHaveBeenCalled(); // direct first
+  }, 10000);
+
+  it("disables server fallback for session after procedure-not-found", async () => {
+    vi.stubGlobal("fetch", async () => { throw new Error("Network request failed"); });
+    const server = vi.fn(async () => { throw new Error('No procedure found on path "crawl.fetchPage"'); });
+    setServerFetchFallback(server);
+    await expect(fetchHtml("https://example.com/a", 1000, 1)).rejects.toThrow(/server fallback also failed/);
+    expect(isServerFallbackDisabled()).toBe(true);
+    await expect(fetchHtml("https://example.com/b", 1000, 1)).rejects.toThrow(/Network request failed/);
+    expect(server).toHaveBeenCalledTimes(1); // not retried per page
+  });
+});
